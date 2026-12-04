@@ -1,14 +1,14 @@
 FollowerAutoInstinct.dll (Follower Auto Instinct's SKSE plugin)
 
 The DLL is licensed under the GNU General Public License, version 3 or later (FollowerAutoInstinct-LICENSE.txt),
-because it links CommonLibSSE-NG. Its source code is a separate download on the mod's Nexus page
-("Follower Auto Instinct - DLL source"), with the CommonLibSSE-NG commit it was built from. The Papyrus scripts, the
+because it links CommonLibSSE-NG. Its source code, with the CommonLibSSE-NG commit it was built from, is at
+https://github.com/94diogo/FollowerAutoInstinct (linked from the mod's Nexus page). The Papyrus scripts, the
 plugin and the other files of the mod are not part of this combined work.
 
 Third-party code built into the DLL:
 
 1. CommonLibSSE-NG (alandtse fork): GPL-3.0-or-later WITH the Modding Exception and the GPL-3.0 Linking Exception
-   (with Corresponding Source). The exceptions' text is in the source download (CommonLibSSE-NG-EXCEPTIONS.md).
+   (with Corresponding Source). The exceptions' text is in the source repository (CommonLibSSE-NG-EXCEPTIONS.md).
 
 2. spdlog
 
