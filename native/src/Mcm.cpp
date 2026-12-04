@@ -15,6 +15,9 @@ namespace fai::mcm
         constexpr RE::FormID kClassFirst = 0x812;  // per class: On, Cd, Dur, Cost (4 in a row), 9 classes
         constexpr RE::FormID kReviveCd = 0x836, kClassFaction = 0x837;
         constexpr RE::FormID kTopicFirst = 0x839;  // per line: topic, info A, info B (3 in a row), 10 lines
+        // FAE (optional): FAE_Role0..8 factions, same numbers as our classes (FAE_Role9 is never used)
+        constexpr const char* kFaePlugin = "FollowerAutoEquip.esp";
+        constexpr RE::FormID  kFaeRoleFirst = 0x8A3;
 
         constexpr float kDefCd[kClassCount] = { 20, 45, 60, 40, 25, 40, 60, 45, 30 };
         constexpr float kDefDur[kClassCount] = { 8, 10, 10, 3, 0, 6, 30, 15, 15 };
@@ -32,6 +35,7 @@ namespace fai::mcm
         RE::TESGlobal*  g_reviveCd = nullptr;
         RE::TESFaction* g_classFaction = nullptr;
         RE::TESTopic*   g_topics[kLineRevive + 1] = {};
+        RE::TESFaction* g_faeRole[kClassCount] = {};  // all null without the FAE
 
         using Clock = std::chrono::steady_clock;
         Clock::time_point g_lastLine{};  // main thread only
@@ -61,6 +65,8 @@ namespace fai::mcm
         }
 
         std::int32_t DetectClassNative(RE::StaticFunctionTag*, RE::Actor* a_actor) { return a_actor ? DetectClass(a_actor) : -1; }
+
+        std::int32_t FaeRoleNative(RE::StaticFunctionTag*, RE::Actor* a_actor) { return FaeRole(a_actor); }
 
         RE::BSFixedString GetVersionNative(RE::StaticFunctionTag*) { return kVersion; }
 
@@ -95,15 +101,21 @@ namespace fai::mcm
             g_topics[i] = dh->LookupForm<RE::TESTopic>(kTopicFirst + static_cast<RE::FormID>(i) * 3, kPlugin);
             topics += g_topics[i] != nullptr;
         }
-        spdlog::info("mcm forms: enabled {} notices {} lines {} shake {} lowflash {}, class globals {}/36, revive {}, faction {}, topics {}/10",
+        int fae = 0;
+        for (int c = 0; c < kClassCount; ++c) {
+            g_faeRole[c] = dh->LookupForm<RE::TESFaction>(kFaeRoleFirst + static_cast<RE::FormID>(c), kFaePlugin);
+            fae += g_faeRole[c] != nullptr;
+        }
+        spdlog::info("mcm forms: enabled {} notices {} lines {} shake {} lowflash {}, class globals {}/36, revive {}, faction {}, topics {}/10, FAE roles {}/9",
             g_enabled != nullptr, g_notices != nullptr, g_lines != nullptr, g_shake != nullptr, g_lowFlash != nullptr, found,
-            g_reviveCd != nullptr, g_classFaction != nullptr, topics);
+            g_reviveCd != nullptr, g_classFaction != nullptr, topics, fae);
     }
 
     bool RegisterNatives(RE::BSScript::IVirtualMachine* a_vm)
     {
         a_vm->RegisterFunction("GetFollowers", "FAI_Native", GetFollowers);
         a_vm->RegisterFunction("DetectClass", "FAI_Native", DetectClassNative);
+        a_vm->RegisterFunction("FaeRole", "FAI_Native", FaeRoleNative);
         a_vm->RegisterFunction("GetVersion", "FAI_Native", GetVersionNative);
         a_vm->RegisterFunction("GetBlocker", "FAI_Native", GetBlockerNative);
         spdlog::info("papyrus natives registered (FAI_Native)");
@@ -164,10 +176,27 @@ namespace fai::mcm
         return kWarrior;
     }
 
+    int FaeRole(RE::Actor* a_actor)
+    {
+        if (!a_actor) {
+            return -1;
+        }
+        // the FAE keeps a follower in at most one of them, and only while it looks after it
+        for (int c = 0; c < kClassCount; ++c) {
+            if (g_faeRole[c] && a_actor->GetFactionRank(g_faeRole[c], false) >= 0) {
+                return c;
+            }
+        }
+        return -1;
+    }
+
     int ClassOf(RE::Actor* a_actor)
     {
         if (!a_actor) {
             return -1;
+        }
+        if (const int fae = FaeRole(a_actor); fae >= 0) {
+            return fae;
         }
         if (g_classFaction) {
             const auto r = a_actor->GetFactionRank(g_classFaction, a_actor->IsPlayerRef());

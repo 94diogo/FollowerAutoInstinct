@@ -1,7 +1,7 @@
 #pragma once
 
 // MCM side of the FAI: the options (Globals of FollowerAutoInstinct.esp, written by FAI_MCM.psc),
-// the class of each follower (picked by hand = rank in FAI_ClassFaction, else detected from skills),
+// the class of each follower (the FAE's role, else picked by hand = rank in FAI_ClassFaction, else detected),
 // the ability lines (FAI_Say* topics, said through FAI_Native.Say) and the Papyrus natives.
 namespace fai::mcm
 {
@@ -31,7 +31,8 @@ namespace fai::mcm
     float ReviveCooldown();
 
     int DetectClass(RE::Actor* a_actor);  // from skills, the FAE's rules
-    int ClassOf(RE::Actor* a_actor);      // picked by hand, else detected
+    int FaeRole(RE::Actor* a_actor);      // the role the FAE gives it (FAE_Role0..8 faction), else -1
+    int ClassOf(RE::Actor* a_actor);      // the FAE's role, else picked by hand, else detected
 
     // Main thread. Says the line if Lines() is on and no ability line played in the group in the
     // last 2 s. Returns whether it was said.

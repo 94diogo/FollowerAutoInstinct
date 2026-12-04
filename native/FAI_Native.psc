@@ -7,6 +7,9 @@ Actor[] Function GetFollowers() global native
 ; automatic class from the follower's skills (0 Tank .. 8 Spellsword), the FAE's rules
 Int Function DetectClass(Actor akActor) global native
 
+; the role the FAE (Follower Auto Equip) gives this follower right now (0 Tank .. 8 Spellsword), -1 if none
+Int Function FaeRole(Actor akActor) global native
+
 ; DLL version, e.g. "0.1.0"
 String Function GetVersion() global native
 

@@ -1137,6 +1137,17 @@ namespace fai::abilities
                 }
                 spdlog::info("group: {}", list.empty() ? "none" : list);
             }
+            // each follower's class whenever it changes, and where it came from
+            static std::unordered_map<RE::FormID, int> lastClass;
+            for (auto* f : s.followers) {
+                const int c = mcm::ClassOf(f);
+                auto [it, added] = lastClass.try_emplace(f->GetFormID(), c);
+                if (added || it->second != c) {
+                    it->second = c;
+                    const char* from = mcm::FaeRole(f) >= 0 ? "FAE" : (c == mcm::DetectClass(f) ? "auto or MCM" : "MCM");
+                    spdlog::info("class: {} ({:08X}) -> {} ({})", f->GetName(), f->GetFormID(), c, from);
+                }
+            }
         }
 
         if (mcm::Enabled()) {
