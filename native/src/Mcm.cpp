@@ -1,0 +1,208 @@
+#include "PCH.h"
+
+#include "Mcm.h"
+
+#include "Party.h"
+
+namespace fai::mcm
+{
+    namespace
+    {
+        constexpr const char* kPlugin = "FollowerAutoInstinct.esp";
+
+        // FormIDs from tools/PluginGen/formids.txt (pinned: never change)
+        constexpr RE::FormID kEnabled = 0x80D, kNotices = 0x80E, kLines = 0x80F, kShake = 0x810, kLowFlash = 0x811;
+        constexpr RE::FormID kClassFirst = 0x812;  // per class: On, Cd, Dur, Cost (4 in a row), 9 classes
+        constexpr RE::FormID kReviveCd = 0x836, kClassFaction = 0x837;
+        constexpr RE::FormID kTopicFirst = 0x839;  // per line: topic, info A, info B (3 in a row), 10 lines
+
+        constexpr float kDefCd[kClassCount] = { 20, 45, 60, 40, 25, 40, 60, 45, 30 };
+        constexpr float kDefDur[kClassCount] = { 8, 10, 10, 3, 0, 6, 30, 15, 15 };
+        constexpr float kDefCost[kClassCount] = { 30, 25, 50, 30, 40, 60, 80, 50, 40 };
+
+        RE::TESGlobal*  g_enabled = nullptr;
+        RE::TESGlobal*  g_notices = nullptr;
+        RE::TESGlobal*  g_lines = nullptr;
+        RE::TESGlobal*  g_shake = nullptr;
+        RE::TESGlobal*  g_lowFlash = nullptr;
+        RE::TESGlobal*  g_on[kClassCount] = {};
+        RE::TESGlobal*  g_cd[kClassCount] = {};
+        RE::TESGlobal*  g_dur[kClassCount] = {};
+        RE::TESGlobal*  g_cost[kClassCount] = {};
+        RE::TESGlobal*  g_reviveCd = nullptr;
+        RE::TESFaction* g_classFaction = nullptr;
+        RE::TESTopic*   g_topics[kLineRevive + 1] = {};
+
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point g_lastLine{};  // main thread only
+
+        float Get(const RE::TESGlobal* a_global, float a_default) { return a_global ? a_global->value : a_default; }
+
+        bool ValidClass(int a_class) { return a_class >= 0 && a_class < kClassCount; }
+
+        // ---- Papyrus natives (registered without callableFromTasklets: the VM runs them in sync
+        // with the main thread, so reading the process lists here is safe)
+        std::vector<RE::Actor*> GetFollowers(RE::StaticFunctionTag*)
+        {
+            std::vector<RE::Actor*> out;
+            auto* pl = RE::ProcessLists::GetSingleton();
+            if (!pl) {
+                return out;
+            }
+            for (auto& h : pl->highActorHandles) {
+                auto p = h.get();
+                auto* a = p.get();
+                // a summoned creature (anyone's) is not a follower of its own
+                if (a && !a->IsDead() && a->IsPlayerTeammate() && !a->GetCommandingActor()) {
+                    out.push_back(a);
+                }
+            }
+            return out;
+        }
+
+        std::int32_t DetectClassNative(RE::StaticFunctionTag*, RE::Actor* a_actor) { return a_actor ? DetectClass(a_actor) : -1; }
+
+        RE::BSFixedString GetVersionNative(RE::StaticFunctionTag*) { return kVersion; }
+
+        RE::BSFixedString GetBlockerNative(RE::StaticFunctionTag*) { return party::Blocker(); }
+    }
+
+    void ResolveForms()
+    {
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        if (!dh) {
+            return;
+        }
+        auto glob = [&](RE::FormID a_id) { return dh->LookupForm<RE::TESGlobal>(a_id, kPlugin); };
+        g_enabled = glob(kEnabled);
+        g_notices = glob(kNotices);
+        g_lines = glob(kLines);
+        g_shake = glob(kShake);
+        g_lowFlash = glob(kLowFlash);
+        int found = 0;
+        for (int c = 0; c < kClassCount; ++c) {
+            const RE::FormID base = kClassFirst + static_cast<RE::FormID>(c) * 4;
+            g_on[c] = glob(base);
+            g_cd[c] = glob(base + 1);
+            g_dur[c] = glob(base + 2);
+            g_cost[c] = glob(base + 3);
+            found += (g_on[c] != nullptr) + (g_cd[c] != nullptr) + (g_dur[c] != nullptr) + (g_cost[c] != nullptr);
+        }
+        g_reviveCd = glob(kReviveCd);
+        g_classFaction = dh->LookupForm<RE::TESFaction>(kClassFaction, kPlugin);
+        int topics = 0;
+        for (int i = 0; i <= kLineRevive; ++i) {
+            g_topics[i] = dh->LookupForm<RE::TESTopic>(kTopicFirst + static_cast<RE::FormID>(i) * 3, kPlugin);
+            topics += g_topics[i] != nullptr;
+        }
+        spdlog::info("mcm forms: enabled {} notices {} lines {} shake {} lowflash {}, class globals {}/36, revive {}, faction {}, topics {}/10",
+            g_enabled != nullptr, g_notices != nullptr, g_lines != nullptr, g_shake != nullptr, g_lowFlash != nullptr, found,
+            g_reviveCd != nullptr, g_classFaction != nullptr, topics);
+    }
+
+    bool RegisterNatives(RE::BSScript::IVirtualMachine* a_vm)
+    {
+        a_vm->RegisterFunction("GetFollowers", "FAI_Native", GetFollowers);
+        a_vm->RegisterFunction("DetectClass", "FAI_Native", DetectClassNative);
+        a_vm->RegisterFunction("GetVersion", "FAI_Native", GetVersionNative);
+        a_vm->RegisterFunction("GetBlocker", "FAI_Native", GetBlockerNative);
+        spdlog::info("papyrus natives registered (FAI_Native)");
+        return true;
+    }
+
+    bool  Enabled() { return Get(g_enabled, 1.0F) != 0.0F; }
+    bool  Notices() { return Get(g_notices, 1.0F) != 0.0F; }
+    bool  Lines() { return Get(g_lines, 1.0F) != 0.0F; }
+    float Shake() { return std::clamp(Get(g_shake, 100.0F), 0.0F, 100.0F); }
+    bool  LowFlash() { return Get(g_lowFlash, 0.0F) != 0.0F; }
+    bool  ClassOn(int a_class) { return ValidClass(a_class) && Get(g_on[a_class], 1.0F) != 0.0F; }
+    float Cooldown(int a_class) { return ValidClass(a_class) ? std::max(Get(g_cd[a_class], kDefCd[a_class]), 0.0F) : 0.0F; }
+    float Duration(int a_class) { return ValidClass(a_class) ? std::max(Get(g_dur[a_class], kDefDur[a_class]), 0.0F) : 0.0F; }
+    float Cost(int a_class) { return ValidClass(a_class) ? std::max(Get(g_cost[a_class], kDefCost[a_class]), 0.0F) : 0.0F; }
+    float ReviveCooldown() { return std::max(Get(g_reviveCd, 90.0F), 0.0F); }
+
+    // The FAE's GetAutoRoleRaw, on base skills.
+    int DetectClass(RE::Actor* a)
+    {
+        auto* o = a->AsActorValueOwner();
+        auto  b = [&](RE::ActorValue v) { return o->GetBaseActorValue(v); };
+        const float oneH = b(RE::ActorValue::kOneHanded), twoH = b(RE::ActorValue::kTwoHanded), bow = b(RE::ActorValue::kArchery);
+        const float block = b(RE::ActorValue::kBlock), heavy = b(RE::ActorValue::kHeavyArmor), light = b(RE::ActorValue::kLightArmor);
+        const float sneak = b(RE::ActorValue::kSneak), destr = b(RE::ActorValue::kDestruction), conj = b(RE::ActorValue::kConjuration);
+        const float resto = b(RE::ActorValue::kRestoration), alter = b(RE::ActorValue::kAlteration), illus = b(RE::ActorValue::kIllusion);
+
+        const float bestMagic = std::max({ destr, conj, resto, alter, illus });
+        const float bestMelee = std::max(oneH, twoH);
+        const float bestCombat = std::max(bestMelee, bow);
+        if (bestMagic > bestCombat) {
+            if (resto >= destr && resto >= conj) {
+                return heavy >= light && heavy > 25.0F ? kPaladin : kHealer;
+            }
+            if (conj > destr) {
+                return kSummoner;
+            }
+            if (oneH >= bestMagic - 10.0F) {
+                return kSpellsword;
+            }
+            return kMage;
+        }
+        if (bow >= bestMelee) {
+            return kArcher;
+        }
+        if (sneak >= bestMelee - 5.0F && light >= heavy && oneH >= twoH) {
+            return kAssassin;
+        }
+        if (block >= twoH && heavy >= light && oneH >= twoH) {
+            return kTank;
+        }
+        if (resto >= 30.0F && heavy >= light) {
+            return kPaladin;
+        }
+        if (destr >= 30.0F && oneH >= twoH && light >= heavy) {
+            return kSpellsword;
+        }
+        return kWarrior;
+    }
+
+    int ClassOf(RE::Actor* a_actor)
+    {
+        if (!a_actor) {
+            return -1;
+        }
+        if (g_classFaction) {
+            const auto r = a_actor->GetFactionRank(g_classFaction, a_actor->IsPlayerRef());
+            if (ValidClass(r)) {
+                return r;
+            }
+        }
+        return DetectClass(a_actor);
+    }
+
+    bool SayLine(RE::Actor* a_actor, int a_line)
+    {
+        if (!a_actor || a_line < 0 || a_line > kLineRevive || !Lines()) {
+            return false;
+        }
+        auto* topic = g_topics[a_line];
+        auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        const auto now = Clock::now();
+        if (!topic || !vm) {
+            spdlog::warn("line {}: topic {} vm {}", a_line, topic != nullptr, vm != nullptr);
+            return false;
+        }
+        if (now - g_lastLine < std::chrono::seconds(2)) {
+            spdlog::info("line {}: skipped, another line in the last 2 s", a_line);
+            return false;
+        }
+        g_lastLine = now;
+        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
+        RE::Actor*    speaker = a_actor;  // copies: the arguments take theirs by move
+        RE::TESTopic* said = topic;
+        auto*         args = RE::MakeFunctionArguments(std::move(speaker), std::move(said));
+        const bool ok = vm->DispatchStaticCall("FAI_Native", "Say", args, none);
+        spdlog::info("line {}: {:08X} says topic {:08X} ({})", a_line, a_actor->GetFormID(), topic->GetFormID(), ok ? "sent" : "FAILED");
+        return ok;
+    }
+
+    void ResetLines() { g_lastLine = {}; }
+}

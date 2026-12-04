@@ -1,0 +1,1255 @@
+#include "PCH.h"
+
+#include "Abilities.h"
+
+#include "Mcm.h"
+#include "Party.h"
+#include "Proto.h"
+
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace fai::abilities
+{
+    namespace
+    {
+        // ---------------------------------------------------------------- forms
+        constexpr const char* kPlugin = "FollowerAutoInstinct.esp";
+
+        // FollowerAutoInstinct.esp (tools/PluginGen/formids.txt, pinned)
+        RE::SpellItem*    g_tankSpell = nullptr;      // 862 +armor
+        RE::SpellItem*    g_warriorSpell = nullptr;   // 865 +damage +stamina regen
+        RE::SpellItem*    g_archerSpell = nullptr;    // 868 -armor -magic resist, red outline
+        RE::SpellItem*    g_assassinSpell = nullptr;  // 86A next blow x2
+        RE::SpellItem*    g_paladinSpell = nullptr;   // 86D allies +armor +magic resist, fai_cu6
+        RE::SpellItem*    g_summonMark = nullptr;     // 86F marker for the extra summon perk
+        RE::SpellItem*    g_summonMark2 = nullptr;    // 87F second marker: one more slot (the two wolves)
+        RE::BGSPerk*      g_summonPerk = nullptr;     // 870 +1 commanded actor while marked
+        RE::SpellItem*    g_bladeSpell = nullptr;     // 80C weapon glow
+        RE::SpellItem*    g_elemSpell[3] = {};        // 803-805 fire, frost, shock damage
+        RE::BGSExplosion* g_elemExp[3] = {};          // 806-808 visual + sound only
+        RE::BGSMessage*   g_names[mcm::kLineRevive + 1] = {};  // 871-87A ability names (notices)
+
+        // game forms
+        RE::SpellItem*        g_invisibility = nullptr;  // Skyrim 027EB6 (as3)
+        RE::SpellItem*        g_stendarr = nullptr;      // Dawnguard 0038B5 (pa1, undead damage)
+        // by Conjuration (03/12): two ghost wolves, ghost archer, ghost bear (ESP 882, 884, 886), Wrathman (Dawnguard 0045B3)
+        RE::SpellItem*        g_summons[4] = {};
+        RE::BGSHazard*        g_circle = nullptr;        // Skyrim 0B62EA CircleVitalityHazard (visual only)
+        RE::TESEffectShader*  g_tankAspect = nullptr;    // Dragonborn 021734
+        RE::BGSArtObject*     g_tankBurst = nullptr;     // Dragonborn 03D58E
+        RE::TESEffectShader*  g_tauntMark = nullptr;     // Skyrim 06DE84 (taunted enemies)
+        RE::BGSKeyword*       g_kwUndead = nullptr;      // Skyrim 013796
+        RE::BGSKeyword*       g_kwBoss[3] = {};          // ActorTypeDragon, ActorTypeGiant, ActorTypeDLC1Boss
+        RE::BGSLocationRefType* g_lrBoss[3] = {};        // Boss, DLC2Miniboss1, DLC2Miniboss2
+
+        const char* kElemName[3] = { "fire", "frost", "shock" };
+        constexpr RE::ActorValue kResistAV[3] = { RE::ActorValue::kResistFire, RE::ActorValue::kResistFrost,
+            RE::ActorValue::kResistShock };
+
+        // ------------------------------------------------------------- numbers
+        // HABILIDADES.md. 70 units ~ 1 m.
+        constexpr float kTauntTrigger = 1000.0F;  // enemy this close to the Tank attacking someone else
+        constexpr float kTauntRadius = 768.0F;
+        constexpr float kWarriorHp = 0.50F;
+        constexpr float kAssassinHp = 0.40F;
+        constexpr float kStrikeSeconds = 6.0F;    // the next blow counts as a sneak attack this long
+        constexpr float kBurstRadius = 300.0F;
+        constexpr float kHealRadius = 300.0F;
+        constexpr float kHealerHp = 0.50F;
+        constexpr float kRevivePct = 0.30F;
+        constexpr float kAuraRadius = 500.0F;
+        constexpr float kReach = 3000.0F;         // how far a follower looks for its trigger
+        constexpr float kGapSeconds = 2.0F;       // between abilities of different followers
+        constexpr float kOutOfCombatGrace = 1.0F; // combat state flickers when a target dies
+
+        // -------------------------------------------------------------- clock
+        // Game seconds: advances only while Update runs (never while paused), so a cooldown or a
+        // duration does not run out in a menu, like the effects the engine times.
+        double g_now = 0.0;
+        std::chrono::steady_clock::time_point g_lastReal{};
+
+        // ------------------------------------------------------------- helpers
+        std::string NameOf(RE::Actor* a)
+        {
+            if (!a) {
+                return "<none>";
+            }
+            const char* n = a->GetDisplayFullName();
+            return fmt::format("{} ({:08X})", n && *n ? n : "?", a->GetFormID());
+        }
+
+        float AV(RE::Actor* a, RE::ActorValue v) { return a->AsActorValueOwner()->GetActorValue(v); }
+
+        float HpPct(RE::Actor* a)
+        {
+            const float mx = a->GetActorValueMax(RE::ActorValue::kHealth);
+            return mx > 0.0F ? AV(a, RE::ActorValue::kHealth) / mx : 1.0F;
+        }
+
+        float Dist(RE::Actor* a, RE::Actor* b) { return a->GetPosition().GetDistance(b->GetPosition()); }
+
+        RE::Actor* TargetOf(RE::Actor* a) { return a->GetActorRuntimeData().currentCombatTarget.get().get(); }
+
+        bool IsDown(RE::Actor* a)
+        {
+            auto* st = a->AsActorState();
+            return st && st->IsBleedingOut();
+        }
+
+        bool IsAlly(RE::Actor* a)
+        {
+            if (!a) {
+                return false;
+            }
+            if (a->IsPlayerRef() || a->IsPlayerTeammate()) {
+                return true;
+            }
+            auto c = a->GetCommandingActor();
+            return c && (c->IsPlayerRef() || c->IsPlayerTeammate());
+        }
+
+        bool Sees(RE::Actor* a_from, RE::Actor* a_to)
+        {
+            bool unused = false;
+            return a_from->HasLineOfSight(a_to, unused);
+        }
+
+        bool IsBoss(RE::Actor* a)
+        {
+            for (auto* kw : g_kwBoss) {
+                if (kw && a->HasKeyword(kw)) {
+                    return true;
+                }
+            }
+            if (auto* x = a->extraList.GetByType<RE::ExtraLocationRefType>(); x && x->locRefType) {
+                for (auto* lr : g_lrBoss) {
+                    if (lr && x->locRefType == lr) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Element the target resists least; a tie goes to the class default (Mage frost, Spellsword shock).
+        int PickElement(RE::Actor* a_target, int a_tieDefault)
+        {
+            float r[3];
+            for (int i = 0; i < 3; ++i) {
+                r[i] = AV(a_target, kResistAV[i]);
+            }
+            const float low = std::min({ r[0], r[1], r[2] });
+            if (std::abs(r[a_tieDefault] - low) < 0.01F) {
+                return a_tieDefault;
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (std::abs(r[i] - low) < 0.01F) {
+                    return i;
+                }
+            }
+            return a_tieDefault;
+        }
+
+        bool HasWeakness(RE::Actor* a)
+        {
+            for (auto av : kResistAV) {
+                if (AV(a, av) < 0.0F) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Damage straight on the target, the amount sent as the magnitude (Round 4: the clean way).
+        void DealElement(RE::Actor* a_caster, RE::Actor* a_target, int a_elem, float a_damage, const char* a_who)
+        {
+            auto* spell = g_elemSpell[a_elem];
+            auto* mc = a_caster->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant);
+            if (!spell || !mc || a_damage <= 0.0F) {
+                spdlog::warn("{}: no hit (spell {} caster {} damage {:.1f})", a_who, spell != nullptr, mc != nullptr, a_damage);
+                return;
+            }
+            const float hp = AV(a_target, RE::ActorValue::kHealth);
+            mc->CastSpellImmediate(spell, false, a_target, 1.0F, false, a_damage, a_caster);
+            // the spell lands a frame later: only the health before it is known here
+            spdlog::info("{}: {} {} {:.1f} on {} (hp before {:.0f})", a_who, NameOf(a_caster), kElemName[a_elem], a_damage,
+                NameOf(a_target), hp);
+        }
+
+        bool Cast(RE::Actor* a_caster, RE::SpellItem* a_spell, RE::Actor* a_target)
+        {
+            auto* mc = a_caster->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant);
+            if (!mc || !a_spell) {
+                return false;
+            }
+            mc->CastSpellImmediate(a_spell, false, a_target, 1.0F, false, 0.0F, a_caster);
+            return true;
+        }
+
+        // Effects of a_spell on a_target cast by a_caster. a_fresh: only the ones that just started
+        // (a game spell the follower may also cast on its own: only ours).
+        std::vector<RE::ActiveEffect*> EffectsOf(RE::Actor* a_target, RE::MagicItem* a_spell, RE::ActorHandle a_caster, bool a_fresh, float a_maxAge = 1.0F)
+        {
+            std::vector<RE::ActiveEffect*> out;
+            auto* mt = a_target ? a_target->AsMagicTarget() : nullptr;
+            auto* list = mt ? mt->GetActiveEffectList() : nullptr;
+            if (!list || !a_spell) {
+                return out;
+            }
+            for (auto* ae : *list) {
+                if (ae && ae->spell == a_spell && ae->caster == a_caster && !ae->flags.any(RE::ActiveEffect::Flag::kDispelled) &&
+                    (!a_fresh || ae->elapsedSeconds < a_maxAge)) {
+                    out.push_back(ae);
+                }
+            }
+            return out;
+        }
+
+        // Sets how long the effects still last. Returns how many it found.
+        int SetRemaining(const std::vector<RE::ActiveEffect*>& a_effects, float a_seconds)
+        {
+            for (auto* ae : a_effects) {
+                ae->duration = ae->elapsedSeconds + std::max(a_seconds, 0.1F);
+            }
+            return static_cast<int>(a_effects.size());
+        }
+
+        // Dispels only effects still in the target's list (a stored pointer is never read before that).
+        void DispelKnown(RE::Actor* a_target, const std::vector<RE::ActiveEffect*>& a_known, RE::MagicItem* a_spell, RE::ActorHandle a_caster)
+        {
+            auto* mt = a_target ? a_target->AsMagicTarget() : nullptr;
+            auto* list = mt ? mt->GetActiveEffectList() : nullptr;
+            if (!list || a_known.empty()) {
+                return;
+            }
+            std::vector<RE::ActiveEffect*> live;
+            for (auto* ae : *list) {
+                // same address AND same spell and caster: a freed effect's memory may hold a new, unrelated one
+                if (ae && std::find(a_known.begin(), a_known.end(), ae) != a_known.end() && ae->spell == a_spell && ae->caster == a_caster) {
+                    live.push_back(ae);
+                }
+            }
+            for (auto* ae : live) {
+                ae->Dispel(true);
+            }
+        }
+
+        // Every effect of one of our ESP spells (nobody else casts them) from a_caster on a_target.
+        void DispelOurs(RE::Actor* a_target, RE::SpellItem* a_spell, RE::ActorHandle a_caster)
+        {
+            for (auto* ae : EffectsOf(a_target, a_spell, a_caster, false)) {
+                ae->Dispel(true);
+            }
+        }
+
+        // ------------------------------------------------------------- notices
+        void Notice(RE::Actor* a_actor, int a_line)
+        {
+            if (!mcm::Notices() || !g_names[a_line]) {
+                return;
+            }
+            std::string ability = g_names[a_line]->GetFullName();
+            const char* n = a_actor->GetDisplayFullName();
+            std::string name = n && *n ? n : "";
+            // <= 50 characters: the name gives way (UTF-8 safe cut)
+            const std::size_t room = ability.size() + 2 < 50 ? 50 - ability.size() - 2 : 0;
+            if (name.size() > room) {
+                std::size_t cut = room;
+                while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) {
+                    --cut;
+                }
+                name.resize(cut);
+            }
+            const std::string text = name.empty() ? ability : name + ": " + ability;
+            RE::SendHUDMessage::ShowHUDMessage(text.c_str());
+        }
+
+        // ---------------------------------------------------------------- state
+        struct Follower
+        {
+            double          ready = 0.0;        // cooldown over at
+            double          reviveReady = 0.0;  // Healer: lifting a fallen ally
+            double          waitLogged = -100.0;
+            bool            inCombat = false;
+            double          outSince = -1.0;  // out of combat since (a dying target makes it flicker)
+            bool            usedThisCombat = false;
+            RE::ActorHandle marked;             // Archer: last marked enemy
+            float           markedMaxHp = 0.0F;
+            RE::ActorHandle bladeTarget;        // Spellsword: target when the blade was lit
+        };
+        std::unordered_map<RE::FormID, Follower> g_fol;
+
+        struct Applied
+        {
+            RE::ActorHandle                target;
+            RE::SpellItem*                 spell = nullptr;
+            bool                           ours = true;  // ESP spell: dispel every effect of it from the owner
+            std::vector<RE::ActiveEffect*> known;        // a game spell: only the effects we started
+            double                         until = 0.0;  // wanted end (game seconds)
+            double                         added = 0.0;
+            bool                           timed = false;  // duration set (else retried for 2 s)
+            bool                           gaveUp = false; // logged once when the 2 s run out
+        };
+
+        struct Active
+        {
+            int                  cls = -1;
+            RE::ActorHandle      owner;
+            RE::FormID           ownerId = 0;
+            double               start = 0.0;
+            double               end = 0.0;
+            double               outOfCombatSince = -1.0;
+            std::vector<Applied> applied;
+            std::vector<std::pair<RE::ActorHandle, RE::ActorHandle>>   redirects;  // enemy -> ally it was sent to
+            std::vector<std::pair<RE::ActorHandle, RE::TESEffectShader*>> shaders;  // DLL shaders, stopped if ended early
+            // Assassin
+            double invisEnd = 0.0;
+            bool   strikeUsed = false;
+            // Healer
+            RE::NiPoint3       center{};
+            double             nextPulse = 0.0;
+            float              healPerSecond = 0.0F;
+            RE::ObjectRefHandle hazard;
+            RE::ActorHandle     revived;  // checked on the next pulse (does restoring health end the bleedout?)
+            // Spellsword
+            RE::ActorHandle lastHitTarget;
+            std::chrono::steady_clock::time_point lastHit{};
+        };
+        std::vector<Active> g_active;
+        double              g_lastAbility = -100.0;
+        RE::FormID          g_lastAbilityOwner = 0;
+
+        // owners whose weapon hits matter (Spellsword blade, Assassin strike): read by the hit sink thread
+        std::mutex                     g_hitLock;
+        std::unordered_set<RE::FormID> g_hitOwners;
+
+        void RebuildHitOwners()
+        {
+            std::unordered_set<RE::FormID> s;
+            for (auto& a : g_active) {
+                if (a.cls == mcm::kSpellsword || (a.cls == mcm::kAssassin && !a.strikeUsed)) {
+                    s.insert(a.ownerId);
+                }
+            }
+            std::lock_guard lock(g_hitLock);
+            g_hitOwners = std::move(s);
+        }
+
+        Active* ActiveOf(RE::FormID a_owner)
+        {
+            for (auto& a : g_active) {
+                if (a.ownerId == a_owner) {
+                    return &a;
+                }
+            }
+            return nullptr;
+        }
+
+        void AddApplied(Active& a_act, RE::Actor* a_target, RE::SpellItem* a_spell, float a_seconds)
+        {
+            auto fx = EffectsOf(a_target, a_spell, a_act.owner, false);
+            const int n = SetRemaining(fx, a_seconds);
+            if (n == 0) {
+                spdlog::info("ability: {} not on {} yet, retried on the next ticks", a_spell->GetName(), NameOf(a_target));
+            }
+            a_act.applied.push_back({ a_target->GetHandle(), a_spell, true, {}, g_now + a_seconds, g_now, n > 0 });
+        }
+
+        void AddAppliedGame(Active& a_act, RE::Actor* a_target, RE::SpellItem* a_spell, float a_seconds)
+        {
+            auto fx = EffectsOf(a_target, a_spell, a_act.owner, true);
+            const int n = SetRemaining(fx, a_seconds);
+            spdlog::info("ability: {} on {}: {} new effects set to {:.0f} s", a_spell->GetName(), NameOf(a_target), n, a_seconds);
+            a_act.applied.push_back({ a_target->GetHandle(), a_spell, false, std::move(fx), g_now + a_seconds, g_now, n > 0 });
+        }
+
+        // a_early: ended before its time (combat over, owner down/dead/gone, option off). Natural
+        // ends dispel too: harmless if the engine already ended them, and it covers a duration that
+        // could not be set.
+        void Finish(Active& a, const char* a_why, bool a_early)
+        {
+            for (auto& [enemy, to] : a.redirects) {
+                proto::Unredirect(enemy, to);
+            }
+            for (auto& ap : a.applied) {
+                auto p = ap.target.get();
+                if (auto* t = p.get()) {
+                    if (ap.ours) {
+                        DispelOurs(t, ap.spell, a.owner);
+                    } else {
+                        DispelKnown(t, ap.known, ap.spell, a.owner);
+                    }
+                }
+            }
+            if (a_early) {
+                for (auto& [who, shader] : a.shaders) {
+                    proto::StopShader(who, shader);
+                }
+            }
+            if (auto ref = a.hazard.get()) {
+                ref->Disable();
+                ref->SetDelete(true);
+            }
+            auto op = a.owner.get();
+            spdlog::info("ability end: class {} {} ({}, {:.1f} s)", a.cls, NameOf(op.get()), a_why, g_now - a.start);
+        }
+
+        // ---------------------------------------------------------------- scene
+        struct Scene
+        {
+            RE::PlayerCharacter*    player = nullptr;
+            std::vector<RE::Actor*> followers;  // teammates (not summons, not mounts)
+            std::vector<RE::Actor*> allies;     // player + teammates + their summons
+            std::vector<RE::Actor*> enemies;    // in combat against our side
+        };
+
+        Scene Look()
+        {
+            Scene s;
+            s.player = RE::PlayerCharacter::GetSingleton();
+            if (!s.player) {
+                return s;
+            }
+            if (!s.player->IsDead()) {
+                s.allies.push_back(s.player);
+            }
+            auto* pl = RE::ProcessLists::GetSingleton();
+            if (!pl) {
+                return s;
+            }
+            for (auto& h : pl->highActorHandles) {
+                auto  ptr = h.get();
+                auto* a = ptr.get();
+                if (!a || a->IsDead() || !a->Is3DLoaded()) {
+                    continue;
+                }
+                if (IsAlly(a)) {
+                    s.allies.push_back(a);
+                    if (a->IsPlayerTeammate() && !a->GetCommandingActor() && !a->IsAMount()) {
+                        s.followers.push_back(a);
+                    }
+                } else if (a->IsInCombat() && (IsAlly(TargetOf(a)) || (a->IsHostileToActor(s.player) && proto::FightsWith(a, s.player->GetHandle())))) {
+                    // our fight only: on one of us, or the player among its combat targets (not a brawl with guards far away)
+                    s.enemies.push_back(a);
+                }
+            }
+            return s;
+        }
+
+        // same place as the player: not through a door, not in another worldspace
+        bool SamePlace(RE::Actor* a, RE::PlayerCharacter* p)
+        {
+            auto* ac = a->GetParentCell();
+            auto* pc = p->GetParentCell();
+            if (!ac || !pc) {
+                return false;
+            }
+            if (ac->IsInteriorCell() || pc->IsInteriorCell()) {
+                return ac == pc;
+            }
+            return a->GetWorldspace() == p->GetWorldspace();
+        }
+
+        // ------------------------------------------------------------ abilities
+        // Each Try* checks its own trigger and, when it fires, does the ability and returns true.
+        // Cost and cooldown are handled by the caller.
+
+        bool TryTank(RE::Actor* f, Follower&, const Scene& s, float dur)
+        {
+            if (!proto::HookReady()) {
+                return false;
+            }
+            bool trigger = false;
+            for (auto* e : s.enemies) {
+                auto* t = TargetOf(e);
+                if (t && t != f && IsAlly(t) && Dist(e, f) <= kTauntTrigger) {
+                    trigger = true;
+                    break;
+                }
+            }
+            if (!trigger) {
+                return false;
+            }
+            std::vector<RE::Actor*> hit;
+            for (auto* e : s.enemies) {
+                if (Dist(e, f) <= kTauntRadius && e->IsHostileToActor(f)) {
+                    hit.push_back(e);
+                }
+            }
+            // worth it only if it pulls someone who is not on the Tank already
+            if (std::none_of(hit.begin(), hit.end(), [f](RE::Actor* e) { return TargetOf(e) != f; })) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kTank;
+            a.owner = f->GetHandle();
+            const auto fh = f->GetHandle();
+            for (auto* e : hit) {
+                proto::Redirect(e->GetHandle(), fh);
+                a.redirects.emplace_back(e->GetHandle(), fh);
+                if (!proto::FightsWith(e, fh)) {
+                    const bool ok = e->StartCombat(f);
+                    spdlog::info("taunt: {} did not have {} among its targets: StartCombat -> {}", NameOf(e), NameOf(f), ok);
+                }
+                if (g_tauntMark) {
+                    e->ApplyEffectShader(g_tauntMark, dur);
+                    a.shaders.emplace_back(e->GetHandle(), g_tauntMark);
+                }
+            }
+            if (Cast(f, g_tankSpell, f)) {
+                AddApplied(a, f, g_tankSpell, dur);
+            }
+            if (g_tankAspect) {
+                f->ApplyEffectShader(g_tankAspect, dur);
+                a.shaders.emplace_back(fh, g_tankAspect);
+            }
+            if (g_tankBurst) {
+                f->ApplyArtObject(g_tankBurst, 3.0F);
+            }
+            spdlog::info("taunt: {} pulls {} enemies", NameOf(f), hit.size());
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        bool TryWarrior(RE::Actor* f, Follower&, const Scene&, float dur)
+        {
+            if (HpPct(f) >= kWarriorHp || !g_warriorSpell) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kWarrior;
+            a.owner = f->GetHandle();
+            Cast(f, g_warriorSpell, f);
+            AddApplied(a, f, g_warriorSpell, dur);
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        bool TryArcher(RE::Actor* f, Follower& st, const Scene& s, float dur)
+        {
+            if (!g_archerSpell) {
+                return false;
+            }
+            // strongest first; the line of sight (costly) only until one is seen
+            std::vector<std::pair<float, RE::Actor*>> byHp;
+            for (auto* e : s.enemies) {
+                if (Dist(e, f) <= kReach) {
+                    byHp.emplace_back(e->GetActorValueMax(RE::ActorValue::kHealth), e);
+                }
+            }
+            std::sort(byHp.begin(), byHp.end(), [](auto& x, auto& y) { return x.first > y.first; });
+            RE::Actor* best = nullptr;
+            float      bestHp = 0.0F;
+            for (auto& [mx, e] : byHp) {
+                if (st.usedThisCombat && mx <= st.markedMaxHp) {
+                    break;  // nobody stronger than the marked one: no trigger
+                }
+                if (Sees(f, e)) {
+                    best = e;
+                    bestHp = mx;
+                    break;
+                }
+            }
+            if (!best) {
+                return false;
+            }
+            // start of combat (nothing marked yet), or someone stronger than the marked one
+            const bool trigger = !st.usedThisCombat || (bestHp > st.markedMaxHp && best->GetHandle() != st.marked);
+            if (!trigger) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kArcher;
+            a.owner = f->GetHandle();
+            Cast(f, g_archerSpell, best);
+            AddApplied(a, best, g_archerSpell, dur);
+            st.marked = best->GetHandle();
+            st.markedMaxHp = bestHp;
+            spdlog::info("archer: {} marks {} (max hp {:.0f})", NameOf(f), NameOf(best), bestHp);
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        bool TryAssassin(RE::Actor* f, Follower&, const Scene& s, float dur)
+        {
+            int onMe = 0;
+            for (auto* e : s.enemies) {
+                onMe += TargetOf(e) == f ? 1 : 0;
+            }
+            if (onMe < 2 && HpPct(f) >= kAssassinHp) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kAssassin;
+            a.owner = f->GetHandle();
+            a.invisEnd = g_now + dur;
+            if (g_invisibility && Cast(f, g_invisibility, f)) {
+                AddAppliedGame(a, f, g_invisibility, dur);
+            }
+            if (g_assassinSpell && Cast(f, g_assassinSpell, f)) {
+                AddApplied(a, f, g_assassinSpell, kStrikeSeconds);
+            }
+            // enemies on the Assassin lose it: each one is sent to the nearest other ally
+            for (auto* e : s.enemies) {
+                if (TargetOf(e) != f) {
+                    continue;
+                }
+                RE::Actor* to = nullptr;
+                float      toD = 1e30F;
+                for (auto* al : s.allies) {
+                    // only someone already among its combat targets: the target hook refuses anyone else
+                    if (al != f && !IsDown(al) && proto::FightsWith(e, al->GetHandle())) {
+                        const float d = Dist(al, e);
+                        if (d < toD) {
+                            toD = d;
+                            to = al;
+                        }
+                    }
+                }
+                if (to) {
+                    proto::Redirect(e->GetHandle(), to->GetHandle());
+                    a.redirects.emplace_back(e->GetHandle(), to->GetHandle());
+                    spdlog::info("assassin: {} drops {} for {}", NameOf(e), NameOf(f), NameOf(to));
+                }
+            }
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        bool TryMage(RE::Actor* f, Follower&, const Scene& s, float)
+        {
+            RE::Actor* center = nullptr;
+            int        bestN = 0;
+            for (auto* e : s.enemies) {
+                if (Dist(e, f) > kReach) {
+                    continue;
+                }
+                int n = 0;
+                for (auto* o : s.enemies) {
+                    n += Dist(o, e) <= kBurstRadius ? 1 : 0;
+                }
+                if (n > bestN && Sees(f, e)) {
+                    bestN = n;
+                    center = e;
+                }
+            }
+            const bool boss = s.enemies.size() == 1 && center && IsBoss(center);
+            if (!center || (bestN < 3 && !boss)) {
+                return false;
+            }
+            const int   elem = PickElement(center, 1);
+            const float dmg = 1.5F * AV(f, RE::ActorValue::kDestruction);
+            if (dmg <= 0.0F || !g_elemSpell[elem]) {
+                return false;
+            }
+            if (g_elemExp[elem] && !mcm::LowFlash()) {
+                center->PlaceObjectAtMe(g_elemExp[elem], false);
+            }
+            const auto pos = center->GetPosition();
+            if (const float shake = mcm::Shake(); shake > 0.0F && s.player->GetPosition().GetDistance(pos) <= 1500.0F) {
+                RE::ShakeCamera(0.5F * shake / 100.0F, pos, 0.5F);
+            }
+            // targets first, damage after: a kill may change the actor lists
+            std::vector<RE::ActorHandle> targets;
+            for (auto* e : s.enemies) {
+                if (e->GetPosition().GetDistance(pos) <= kBurstRadius) {
+                    targets.push_back(e->GetHandle());
+                }
+            }
+            for (auto& h : targets) {
+                auto p = h.get();
+                if (auto* t = p.get(); t && !t->IsDead()) {
+                    DealElement(f, t, elem, dmg, "mage");
+                }
+            }
+            spdlog::info("mage: {} {} burst on {} ({} enemies{}), {:.1f} each", NameOf(f), kElemName[elem], NameOf(center),
+                targets.size(), boss ? ", boss" : "", dmg);
+            return true;  // instant: nothing to keep
+        }
+
+        bool TrySpellsword(RE::Actor* f, Follower& st, const Scene&, float dur)
+        {
+            auto* stt = f->AsActorState();
+            auto* t = TargetOf(f);
+            if (!g_bladeSpell || !stt || !stt->IsWeaponDrawn() || !t || t->IsDead() || IsAlly(t)) {
+                return false;
+            }
+            auto* w = f->GetEquippedObject(false);
+            auto* weap = w ? w->As<RE::TESObjectWEAP>() : nullptr;
+            if (!weap || weap->IsBow() || weap->IsCrossbow() || weap->IsStaff() || weap->IsHandToHandMelee()) {
+                return false;
+            }
+            // start of combat, or a new target with a weakness
+            const bool trigger = !st.usedThisCombat || (t->GetHandle() != st.bladeTarget && HasWeakness(t));
+            if (!trigger) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kSpellsword;
+            a.owner = f->GetHandle();
+            Cast(f, g_bladeSpell, f);
+            AddApplied(a, f, g_bladeSpell, dur);
+            st.bladeTarget = t->GetHandle();
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        bool TryHealer(RE::Actor* f, Follower& st, const Scene& s, float dur)
+        {
+            const bool canRevive = g_now >= st.reviveReady;
+            RE::Actor* down = nullptr;
+            RE::Actor* worst = nullptr;
+            float      worstPct = 2.0F;
+            int        hurt = 0;
+            for (auto* al : s.allies) {
+                if (Dist(al, f) > kReach) {
+                    continue;
+                }
+                if (IsDown(al)) {
+                    if (canRevive && !down) {
+                        down = al;
+                    }
+                    continue;
+                }
+                const float pct = HpPct(al);
+                if (pct < kHealerHp) {
+                    ++hurt;
+                    if (pct < worstPct) {
+                        worstPct = pct;
+                        worst = al;
+                    }
+                }
+            }
+            RE::Actor* at = down ? down : (hurt >= 2 ? worst : nullptr);
+            if (!at) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kHealer;
+            a.owner = f->GetHandle();
+            a.center = at->GetPosition();
+            a.healPerSecond = AV(f, RE::ActorValue::kRestoration) / 4.0F;
+            a.nextPulse = g_now + 1.0;
+            if (g_circle) {
+                if (auto ref = at->PlaceObjectAtMe(g_circle, false)) {
+                    a.hazard = ref->GetHandle();
+                }
+            }
+            spdlog::info("healer: {} circle on {} ({} hurt, down {}), {:.1f}/s for {:.0f} s", NameOf(f), NameOf(at), hurt,
+                down != nullptr, a.healPerSecond, dur);
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        int CommandedBy(RE::Actor* a_owner)
+        {
+            int  n = 0;
+            auto* pl = RE::ProcessLists::GetSingleton();
+            if (!pl) {
+                return 0;
+            }
+            for (auto& h : pl->highActorHandles) {
+                auto p = h.get();
+                if (auto* a = p.get(); a && !a->IsDead() && a->GetCommandingActor().get() == a_owner) {
+                    ++n;
+                }
+            }
+            return n;
+        }
+
+        bool TrySummoner(RE::Actor* f, Follower&, const Scene& s, float dur)
+        {
+            int enemies = 0;
+            for (auto* e : s.enemies) {
+                enemies += Dist(e, f) <= kReach ? 1 : 0;
+            }
+            int ours = 0;
+            for (auto* al : s.allies) {
+                ours += Dist(al, f) <= kReach ? 1 : 0;
+            }
+            const bool boss = s.enemies.size() == 1 && Dist(s.enemies[0], f) <= kReach && IsBoss(s.enemies[0]);
+            if (enemies - ours < 2 && !boss) {
+                return false;
+            }
+            const float conj = AV(f, RE::ActorValue::kConjuration);
+            const int   tier = conj < 25.0F ? 0 : conj < 50.0F ? 1 : conj < 75.0F ? 2 : 3;
+            auto*       spell = g_summons[tier];
+            if (!spell) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kSummoner;
+            a.owner = f->GetHandle();
+            // not counted in the follower's own limit: the perk gives +1 while the marker is on
+            if (g_summonPerk && g_summonMark) {
+                auto* base = f->GetActorBase();
+                if (base && !f->HasPerk(g_summonPerk)) {
+                    // NPC perks live on the base (Actor::AddPerk does nothing on an NPC). Only this perk's entries
+                    // are applied: ApplyPerksFromBase would apply the follower's other perks a second time.
+                    const bool added = base->AddPerk(g_summonPerk, 1);
+                    if (added) {
+                        for (auto* entry : g_summonPerk->perkEntries) {
+                            if (entry) {
+                                entry->ApplyPerkEntry(f);
+                            }
+                        }
+                    }
+                    spdlog::info("summoner: perk on {} added {} -> has {}", NameOf(f), added, f->HasPerk(g_summonPerk));
+                }
+                if (Cast(f, g_summonMark, f)) {
+                    AddApplied(a, f, g_summonMark, dur);
+                }
+                // the wolves come in two: a second slot while they last
+                if (tier == 0 && g_summonMark2 && Cast(f, g_summonMark2, f)) {
+                    AddApplied(a, f, g_summonMark2, dur);
+                }
+            }
+            const int before = CommandedBy(f);
+            Cast(f, spell, f);
+            if (tier == 3) {
+                AddAppliedGame(a, f, spell, dur);  // the game's own spell: only the effects we started
+            } else {
+                AddApplied(a, f, spell, dur);
+            }
+            spdlog::info("summoner: {} conjuration {:.0f} tier {} ({}), {} enemies vs {} ours{}, summons before {}", NameOf(f), conj, tier,
+                spell->GetName(), enemies, ours, boss ? ", boss" : "", before);
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        void AuraOn(Active& a, RE::Actor* f, const Scene& s)
+        {
+            const float left = static_cast<float>(a.end - g_now);
+            if (!g_paladinSpell) {
+                return;
+            }
+            // an aura: whoever walks away (100 u of margin against flicker) loses it, and gets it back on return
+            for (auto it = a.applied.begin(); it != a.applied.end();) {
+                auto tp = it->target.get();
+                auto* t = tp.get();
+                if (it->spell == g_paladinSpell && t && t != f && Dist(t, f) > kAuraRadius + 100.0F) {
+                    DispelOurs(t, g_paladinSpell, a.owner);
+                    it = a.applied.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (left < 0.5F) {
+                return;
+            }
+            for (auto* al : s.allies) {
+                if (Dist(al, f) > kAuraRadius) {
+                    continue;
+                }
+                const auto h = al->GetHandle();
+                bool has = false;
+                for (auto& ap : a.applied) {
+                    if (ap.spell == g_paladinSpell && ap.target == h) {
+                        has = true;
+                        break;
+                    }
+                }
+                if (!has && Cast(f, g_paladinSpell, al)) {
+                    AddApplied(a, al, g_paladinSpell, left);
+                }
+            }
+        }
+
+        bool TryPaladin(RE::Actor* f, Follower& st, const Scene& s, float dur)
+        {
+            bool undead = false;
+            for (auto* e : s.enemies) {
+                if (g_kwUndead && e->HasKeyword(g_kwUndead) && Dist(e, f) <= kReach) {
+                    undead = true;
+                    break;
+                }
+            }
+            bool anyNear = false;
+            for (auto* e : s.enemies) {
+                if (Dist(e, f) <= kReach) {
+                    anyNear = true;
+                    break;
+                }
+            }
+            if (!anyNear || (st.usedThisCombat && !undead)) {
+                return false;
+            }
+            Active a;
+            a.cls = mcm::kPaladin;
+            a.owner = f->GetHandle();
+            a.start = g_now;
+            a.end = g_now + dur;
+            if (g_stendarr && Cast(f, g_stendarr, f)) {
+                AddAppliedGame(a, f, g_stendarr, dur);
+            }
+            AuraOn(a, f, s);
+            spdlog::info("paladin: {} aura, {} allies{}", NameOf(f), std::count_if(a.applied.begin(), a.applied.end(), [](const Applied& ap) { return ap.spell == g_paladinSpell; }), undead ? ", undead near" : "");
+            g_active.push_back(std::move(a));
+            return true;
+        }
+
+        using TryFn = bool (*)(RE::Actor*, Follower&, const Scene&, float);
+        constexpr TryFn kTry[mcm::kClassCount] = { TryTank, TryWarrior, TryArcher, TryAssassin, TryMage, TryHealer, TrySummoner,
+            TryPaladin, TrySpellsword };
+
+        bool UsesStamina(int c) { return c <= mcm::kAssassin; }
+
+        // ---------------------------------------------------------- running ones
+        void HealPulse(Active& a, RE::Actor* f, const Scene& s)
+        {
+            auto& st = g_fol[a.ownerId];
+            if (a.revived) {
+                auto rp = a.revived.get();
+                if (auto* r = rp.get()) {
+                    spdlog::info("healer: 1 s after the lift {} bleeding out {} hp {:.0f}", NameOf(r), IsDown(r), AV(r, RE::ActorValue::kHealth));
+                }
+                a.revived = {};
+            }
+            for (auto* al : s.allies) {
+                if (al->GetPosition().GetDistance(a.center) > kHealRadius) {
+                    continue;
+                }
+                auto*       o = al->AsActorValueOwner();
+                const float mx = al->GetActorValueMax(RE::ActorValue::kHealth);
+                const float hp = AV(al, RE::ActorValue::kHealth);
+                if (IsDown(al)) {
+                    if (g_now < st.reviveReady) {
+                        continue;
+                    }
+                    st.reviveReady = g_now + mcm::ReviveCooldown();
+                    o->RestoreActorValue(RE::ActorValue::kHealth, std::max(0.0F, kRevivePct * mx - hp));
+                    // Round 5 in game: health alone does not end the bleedout (an essential teammate stays down
+                    // until the fight is over, even at full health). Alive again, then the stand-up animation.
+                    if (IsDown(al) && al != s.player) {
+                        al->SetLifeState(RE::ACTOR_LIFE_STATE::kAlive);
+                        al->NotifyAnimationGraph("BleedOutStop");
+                    }
+                    a.revived = al->GetHandle();
+                    spdlog::info("healer: {} lifts {} hp {:.0f} -> {:.0f} (30% of {:.0f}), bleeding out now {}", NameOf(f), NameOf(al), hp,
+                        AV(al, RE::ActorValue::kHealth), mx, IsDown(al));
+                    Notice(f, mcm::kLineRevive);
+                    mcm::SayLine(f, mcm::kLineRevive);
+                    continue;
+                }
+                if (a.healPerSecond > 0.0F && hp < mx) {
+                    o->RestoreActorValue(RE::ActorValue::kHealth, a.healPerSecond);
+                }
+            }
+        }
+
+        // false = ended
+        bool Keep(Active& a, const Scene& s)
+        {
+            auto  op = a.owner.get();
+            auto* f = op.get();
+            const char* why = nullptr;
+            if (!f || f->IsDead()) {
+                why = "owner dead";
+            } else if (IsDown(f) && a.cls != mcm::kSummoner) {  // the creature keeps fighting over a downed owner
+                why = "owner down";
+            } else if (!f->IsPlayerTeammate()) {
+                why = "left the group";
+            } else if (!f->Is3DLoaded() || !SamePlace(f, s.player)) {
+                why = "other cell";
+            } else if (!mcm::Enabled() || !mcm::ClassOn(a.cls)) {
+                why = "turned off";
+            } else if (!f->IsInCombat() && !(a.cls == mcm::kSummoner && IsDown(f))) {
+                if (a.outOfCombatSince < 0.0) {
+                    a.outOfCombatSince = g_now;
+                }
+                if (g_now - a.outOfCombatSince >= kOutOfCombatGrace) {
+                    why = "combat over";
+                }
+            } else {
+                a.outOfCombatSince = -1.0;
+            }
+            if (why) {
+                Finish(a, why, true);
+                return false;
+            }
+            // an effect that was not in the list right after the cast: set its duration once it shows up
+            for (auto& ap : a.applied) {
+                if (ap.timed) {
+                    continue;
+                }
+                if (g_now - ap.added > 2.0) {
+                    if (!ap.gaveUp) {
+                        ap.gaveUp = true;
+                        spdlog::warn("ability: {} never showed up in 2 s, the ESP duration stays", ap.spell->GetName());
+                    }
+                    continue;
+                }
+                auto tp = ap.target.get();
+                if (auto* t = tp.get()) {
+                    auto fx = EffectsOf(t, ap.spell, a.owner, !ap.ours, static_cast<float>(g_now - ap.added) + 0.5F);
+                    if (SetRemaining(fx, static_cast<float>(ap.until - g_now)) > 0) {
+                        ap.timed = true;
+                        if (!ap.ours) {
+                            ap.known = std::move(fx);
+                        }
+                        spdlog::info("ability: {} on {} timed late", ap.spell->GetName(), NameOf(t));
+                    }
+                }
+            }
+            switch (a.cls) {
+            case mcm::kAssassin:
+                if (a.invisEnd > 0.0 && g_now >= a.invisEnd) {
+                    a.invisEnd = 0.0;
+                    for (auto& [enemy, to] : a.redirects) {
+                        proto::Unredirect(enemy, to);
+                    }
+                    a.redirects.clear();
+                    for (auto& ap : a.applied) {
+                        if (!ap.ours) {
+                            DispelKnown(f, ap.known, ap.spell, a.owner);  // the invisibility
+                        }
+                    }
+                }
+                break;
+            case mcm::kHealer:
+                while (g_now >= a.nextPulse && a.nextPulse <= a.end + 0.001) {
+                    HealPulse(a, f, s);
+                    a.nextPulse += 1.0;
+                }
+                break;
+            case mcm::kPaladin:
+                AuraOn(a, f, s);
+                break;
+            default:
+                break;
+            }
+            // after the per-class step: the Healer's last pulse falls on the end itself
+            if (g_now >= a.end) {
+                Finish(a, "time", false);
+                return false;
+            }
+            return true;
+        }
+    }
+
+    void ResolveForms()
+    {
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        if (!dh) {
+            return;
+        }
+        auto spell = [&](RE::FormID id, std::string_view file) { return dh->LookupForm<RE::SpellItem>(id, file); };
+        g_tankSpell = spell(0x862, kPlugin);
+        g_warriorSpell = spell(0x865, kPlugin);
+        g_archerSpell = spell(0x868, kPlugin);
+        g_assassinSpell = spell(0x86A, kPlugin);
+        g_paladinSpell = spell(0x86D, kPlugin);
+        g_summonMark = spell(0x86F, kPlugin);
+        g_summonPerk = dh->LookupForm<RE::BGSPerk>(0x870, kPlugin);
+        g_bladeSpell = spell(0x80C, kPlugin);
+        for (int i = 0; i < 3; ++i) {
+            g_elemSpell[i] = spell(0x803 + i, kPlugin);
+            g_elemExp[i] = dh->LookupForm<RE::BGSExplosion>(0x806 + i, kPlugin);
+        }
+        int names = 0;
+        for (int i = 0; i <= mcm::kLineRevive; ++i) {
+            g_names[i] = dh->LookupForm<RE::BGSMessage>(0x871 + static_cast<RE::FormID>(i), kPlugin);
+            names += g_names[i] != nullptr;
+        }
+        g_invisibility = spell(0x027EB6, "Skyrim.esm");
+        g_stendarr = spell(0x0038B5, "Dawnguard.esm");
+        g_summonMark2 = spell(0x87F, kPlugin);
+        g_summons[0] = spell(0x882, kPlugin);
+        g_summons[1] = spell(0x884, kPlugin);
+        g_summons[2] = spell(0x886, kPlugin);
+        g_summons[3] = spell(0x0045B3, "Dawnguard.esm");
+        int summonsFound = 0;
+        for (auto* sp : g_summons) {
+            summonsFound += sp != nullptr;
+        }
+        g_circle = dh->LookupForm<RE::BGSHazard>(0x0B62EA, "Skyrim.esm");
+        g_tankAspect = dh->LookupForm<RE::TESEffectShader>(0x021734, "Dragonborn.esm");
+        g_tankBurst = dh->LookupForm<RE::BGSArtObject>(0x03D58E, "Dragonborn.esm");
+        g_tauntMark = dh->LookupForm<RE::TESEffectShader>(0x06DE84, "Skyrim.esm");
+        g_kwUndead = dh->LookupForm<RE::BGSKeyword>(0x013796, "Skyrim.esm");
+        g_kwBoss[0] = dh->LookupForm<RE::BGSKeyword>(0x035D59, "Skyrim.esm");
+        g_kwBoss[1] = dh->LookupForm<RE::BGSKeyword>(0x10E984, "Skyrim.esm");
+        g_kwBoss[2] = dh->LookupForm<RE::BGSKeyword>(0x01269F, "Dawnguard.esm");
+        g_lrBoss[0] = dh->LookupForm<RE::BGSLocationRefType>(0x0130F7, "Skyrim.esm");
+        g_lrBoss[1] = dh->LookupForm<RE::BGSLocationRefType>(0x0206B4, "Dragonborn.esm");
+        g_lrBoss[2] = dh->LookupForm<RE::BGSLocationRefType>(0x01D4CC, "Dragonborn.esm");
+        spdlog::info("abilities forms: tank {} warrior {} archer {} assassin {} paladin {} mark {} perk {} blade {} elems {}{}{} "
+                     "names {}/10 | invis {} stendarr {} summons {}/4 mark2 {} circle {} aspect {} burst {} taunt mark {} undead {} boss kw {}{}{} loc {}{}{}",
+            g_tankSpell != nullptr, g_warriorSpell != nullptr, g_archerSpell != nullptr, g_assassinSpell != nullptr,
+            g_paladinSpell != nullptr, g_summonMark != nullptr, g_summonPerk != nullptr, g_bladeSpell != nullptr,
+            g_elemSpell[0] != nullptr, g_elemSpell[1] != nullptr, g_elemSpell[2] != nullptr, names, g_invisibility != nullptr,
+            g_stendarr != nullptr, summonsFound, g_summonMark2 != nullptr, g_circle != nullptr, g_tankAspect != nullptr, g_tankBurst != nullptr,
+            g_tauntMark != nullptr, g_kwUndead != nullptr, g_kwBoss[0] != nullptr, g_kwBoss[1] != nullptr, g_kwBoss[2] != nullptr,
+            g_lrBoss[0] != nullptr, g_lrBoss[1] != nullptr, g_lrBoss[2] != nullptr);
+    }
+
+    void Reset()
+    {
+        // main thread, no tick running: the redirect table is cleared by the prototype's load handler
+        g_fol.clear();
+        g_active.clear();
+        g_lastAbility = -100.0;
+        g_lastAbilityOwner = 0;
+        g_lastReal = {};
+        {
+            std::lock_guard lock(g_hitLock);
+            g_hitOwners.clear();
+        }
+    }
+
+    void Update()
+    {
+        // clock: at most 0.5 s per step (ticks are 0.3 s) (a pause or a load between two ticks does not count)
+        const auto real = std::chrono::steady_clock::now();
+        if (g_lastReal.time_since_epoch().count() != 0) {
+            g_now += std::min(std::chrono::duration<double>(real - g_lastReal).count(), 0.5);
+        }
+        g_lastReal = real;
+
+        const Scene s = Look();
+        if (!s.player) {
+            return;
+        }
+
+        // running abilities first: they end even with the mod turned off
+        for (auto it = g_active.begin(); it != g_active.end();) {
+            if (Keep(*it, s)) {
+                ++it;
+            } else {
+                it = g_active.erase(it);
+            }
+        }
+
+        {  // the group in the log whenever it changes (IDs for console tests)
+            static std::vector<RE::FormID> lastGroup;
+            std::vector<RE::FormID>        group;
+            for (auto* f : s.followers) {
+                group.push_back(f->GetFormID());
+            }
+            std::sort(group.begin(), group.end());
+            if (group != lastGroup) {
+                lastGroup = group;
+                std::string list;
+                for (auto* f : s.followers) {
+                    list += fmt::format("{}{} ({:08X})", list.empty() ? "" : ", ", f->GetName(), f->GetFormID());
+                }
+                spdlog::info("group: {}", list.empty() ? "none" : list);
+            }
+        }
+
+        if (mcm::Enabled()) {
+            for (auto* f : s.followers) {
+                auto& st = g_fol[f->GetFormID()];
+                if (!f->IsInCombat()) {
+                    if (st.outSince < 0.0) {
+                        st.outSince = g_now;
+                    }
+                    if (g_now - st.outSince >= 2.0) {
+                        st.inCombat = false;
+                    }
+                    continue;
+                }
+                st.outSince = -1.0;
+                if (!st.inCombat) {  // a new combat (out of it for 2 s or more)
+                    st.inCombat = true;
+                    st.usedThisCombat = false;
+                    st.marked = {};
+                    st.markedMaxHp = 0.0F;
+                    st.bladeTarget = {};
+                }
+                if (IsDown(f) || g_now < st.ready || ActiveOf(f->GetFormID()) || !SamePlace(f, s.player)) {
+                    continue;
+                }
+                const int c = mcm::ClassOf(f);
+                if (c < 0 || c >= mcm::kClassCount || !mcm::ClassOn(c)) {
+                    continue;
+                }
+                if (g_now - g_lastAbility < kGapSeconds && g_lastAbilityOwner != f->GetFormID()) {
+                    continue;
+                }
+                if (party::HoldAbilities()) {
+                    continue;  // order "hold"
+                }
+                // the cost is checked before the trigger work, paid only when it fires
+                const float cost = mcm::Cost(c);
+                const auto  pool = UsesStamina(c) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka;
+                const float have = AV(f, pool);
+                if (have < cost) {
+                    if (g_now - st.waitLogged >= 10.0) {
+                        st.waitLogged = g_now;
+                        spdlog::info("wait: {} class {} has {:.0f} {} of {:.0f}", NameOf(f), c, have,
+                            UsesStamina(c) ? "stamina" : "magicka", cost);
+                    }
+                    continue;
+                }
+                const float dur = mcm::Duration(c);
+                const auto  before = g_active.size();
+                if (!kTry[c](f, st, s, dur)) {
+                    continue;
+                }
+                if (g_active.size() > before) {
+                    auto& a = g_active.back();
+                    a.ownerId = f->GetFormID();
+                    a.start = g_now;
+                    // Assassin: the strike outlasts the invisibility
+                    a.end = g_now + (c == mcm::kAssassin ? std::max(dur, kStrikeSeconds) : dur);
+                }
+                if (cost > 0.0F) {
+                    f->AsActorValueOwner()->DamageActorValue(pool, cost);
+                }
+                st.ready = g_now + mcm::Cooldown(c);
+                st.usedThisCombat = true;
+                g_lastAbility = g_now;
+                g_lastAbilityOwner = f->GetFormID();
+                spdlog::info("ability: {} class {} (cost {:.0f} {}: {:.0f} -> {:.0f}, cooldown {:.0f} s, duration {:.0f} s)", NameOf(f), c,
+                    cost, UsesStamina(c) ? "stamina" : "magicka", have, AV(f, pool), mcm::Cooldown(c), dur);
+                Notice(f, c);
+                mcm::SayLine(f, c);
+            }
+        }
+        party::Update(g_now, s.player, s.followers, s.enemies);
+        RebuildHitOwners();
+    }
+
+    bool WantsHit(RE::FormID a_attacker)
+    {
+        std::lock_guard lock(g_hitLock);
+        return g_hitOwners.contains(a_attacker);
+    }
+
+    void OnWeaponHit(RE::ActorHandle a_attacker, RE::ActorHandle a_target, bool a_melee)
+    {
+        auto  ap = a_attacker.get();
+        auto  tp = a_target.get();
+        auto* f = ap.get();
+        auto* t = tp.get();
+        if (!f || !t) {
+            return;
+        }
+        auto* a = ActiveOf(f->GetFormID());
+        if (!a) {
+            return;
+        }
+        if (a->cls == mcm::kAssassin && !a->strikeUsed && !t->IsDead() && !IsAlly(t) && t->IsHostileToActor(f)) {
+            // the strike was this blow (the damage is already done): take it off
+            a->strikeUsed = true;
+            DispelOurs(f, g_assassinSpell, a->owner);
+            spdlog::info("assassin: {} strike used on {}", NameOf(f), NameOf(t));
+            RebuildHitOwners();
+            return;
+        }
+        if (a->cls != mcm::kSpellsword || !a_melee || t->IsDead() || IsAlly(t) || !t->IsHostileToActor(f) || g_now >= a->end) {
+            return;
+        }
+        // an enchanted weapon raises two hit events for one swing: one extra damage per 0.25 s per target
+        const auto real = std::chrono::steady_clock::now();
+        if (a->lastHitTarget == a_target && real - a->lastHit < std::chrono::milliseconds(250)) {
+            return;
+        }
+        a->lastHitTarget = a_target;
+        a->lastHit = real;
+        DealElement(f, t, PickElement(t, 2), 10.0F + AV(f, RE::ActorValue::kDestruction) / 5.0F, "blade");
+    }
+}

@@ -1,0 +1,40 @@
+#pragma once
+
+// MCM side of the FAI: the options (Globals of FollowerAutoInstinct.esp, written by FAI_MCM.psc),
+// the class of each follower (picked by hand = rank in FAI_ClassFaction, else detected from skills),
+// the ability lines (FAI_Say* topics, said through FAI_Native.Say) and the Papyrus natives.
+namespace fai::mcm
+{
+    inline constexpr const char* kVersion = "1.0.0";  // log and MCM
+
+    // class order everywhere: the FAE's
+    enum Class : int
+    {
+        kTank, kWarrior, kArcher, kAssassin, kMage, kHealer, kSummoner, kPaladin, kSpellsword, kClassCount
+    };
+    // line topics: one per class, then the Healer's revive
+    constexpr int kLineRevive = 9;
+
+    void ResolveForms();                 // kDataLoaded
+    bool RegisterNatives(RE::BSScript::IVirtualMachine* a_vm);
+
+    // options; a missing Global (plugin not active) gives the default
+    bool  Enabled();
+    bool  Notices();
+    bool  Lines();
+    float Shake();     // 0-100
+    bool  LowFlash();
+    bool  ClassOn(int a_class);
+    float Cooldown(int a_class);
+    float Duration(int a_class);
+    float Cost(int a_class);
+    float ReviveCooldown();
+
+    int DetectClass(RE::Actor* a_actor);  // from skills, the FAE's rules
+    int ClassOf(RE::Actor* a_actor);      // picked by hand, else detected
+
+    // Main thread. Says the line if Lines() is on and no ability line played in the group in the
+    // last 2 s. Returns whether it was said.
+    bool SayLine(RE::Actor* a_actor, int a_line);
+    void ResetLines();  // on load
+}
