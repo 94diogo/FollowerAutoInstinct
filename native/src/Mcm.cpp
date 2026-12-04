@@ -188,12 +188,13 @@ namespace fai::mcm
         if (auto* st = a->AsActorState(); st && st->IsReanimated()) {
             return false;
         }
-        // a reference and a base both made at runtime: a raised corpse (Shallow Graves and the like) set as a
-        // teammate by a script. A follower recruited that way is in CurrentFollowerFaction and stays.
-        auto* base = a->GetActorBase();
-        if (a->IsDynamicForm() && base && base->IsDynamicForm()) {
+        // a reference made at runtime (a copy of a corpse raised by a script, Shallow Graves and the like, whose
+        // base may be the vanilla NPC) is a teammate only for the spell. A follower recruited that way is in
+        // CurrentFollowerFaction, or the FAE gives it a role, and stays.
+        if (a->IsDynamicForm()) {
             static auto* current = RE::TESForm::LookupByID<RE::TESFaction>(0x0005C84E);
-            if (!current || a->GetFactionRank(current, false) < 0) {
+            const bool recruited = current && a->GetFactionRank(current, false) >= 0;
+            if (!recruited && FaeRole(a) < 0) {
                 return false;
             }
         }
