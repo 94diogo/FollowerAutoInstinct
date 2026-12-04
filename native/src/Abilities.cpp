@@ -427,7 +427,7 @@ namespace fai::abilities
                 }
                 if (IsAlly(a)) {
                     s.allies.push_back(a);
-                    if (a->IsPlayerTeammate() && !a->GetCommandingActor() && !a->IsAMount()) {
+                    if (mcm::IsGroupMember(a)) {
                         s.followers.push_back(a);
                     }
                 } else if (a->IsInCombat() && (IsAlly(TargetOf(a)) || (a->IsHostileToActor(s.player) && proto::FightsWith(a, s.player->GetHandle())))) {

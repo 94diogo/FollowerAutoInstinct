@@ -34,6 +34,10 @@ namespace fai::mcm
     int FaeRole(RE::Actor* a_actor);      // the role the FAE gives it (FAE_Role0..8 faction), else -1
     int ClassOf(RE::Actor* a_actor);      // the FAE's role, else picked by hand, else detected
 
+    // A follower of the group: a living teammate of its own (not summoned, raised or commanded), enabled, and not
+    // a temporary copy made at runtime (a raised corpse from a perk or a spell) unless it was recruited.
+    bool IsGroupMember(RE::Actor* a_actor);
+
     // Main thread. Says the line if Lines() is on and no ability line played in the group in the
     // last 2 s. Returns whether it was said.
     bool SayLine(RE::Actor* a_actor, int a_line);

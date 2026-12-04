@@ -244,7 +244,7 @@ namespace fai::proto
             RE::NiPointer<RE::Actor> best;
             float bestD = 1e30F;
             ForEachHighActor([&](RE::Actor* a) {
-                if (!a->IsPlayerTeammate() || a->IsDead() || a->GetCommandingActor()) {
+                if (!mcm::IsGroupMember(a)) {
                     return;
                 }
                 const float d = Dist(a, player);
@@ -1361,7 +1361,7 @@ namespace fai::proto
             std::size_t followers = 0;
             ForEachHighActor([&](RE::Actor* a) {
                 ++actors;
-                followers += a->IsPlayerTeammate() ? 1 : 0;
+                followers += mcm::IsGroupMember(a) ? 1 : 0;
             });
 
             abilities::Update();

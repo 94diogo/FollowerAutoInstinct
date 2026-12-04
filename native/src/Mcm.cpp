@@ -56,8 +56,8 @@ namespace fai::mcm
             for (auto& h : pl->highActorHandles) {
                 auto p = h.get();
                 auto* a = p.get();
-                // a summoned creature (anyone's) is not a follower of its own
-                if (a && !a->IsDead() && a->IsPlayerTeammate() && !a->GetCommandingActor()) {
+                // a summoned or raised creature (anyone's) is not a follower of its own
+                if (IsGroupMember(a)) {
                     out.push_back(a);
                 }
             }
@@ -174,6 +174,30 @@ namespace fai::mcm
             return kSpellsword;
         }
         return kWarrior;
+    }
+
+    bool IsGroupMember(RE::Actor* a_actor)
+    {
+        auto* a = a_actor;
+        if (!a || a->IsDead() || !a->IsPlayerTeammate() || a->IsDisabled() || a->IsDeleted() || a->IsAMount()) {
+            return false;
+        }
+        if (a->GetCommandingActor() || a->IsCommandedActor() || a->IsSummoned()) {
+            return false;
+        }
+        if (auto* st = a->AsActorState(); st && st->IsReanimated()) {
+            return false;
+        }
+        // a reference and a base both made at runtime: a raised corpse (Shallow Graves and the like) set as a
+        // teammate by a script. A follower recruited that way is in CurrentFollowerFaction and stays.
+        auto* base = a->GetActorBase();
+        if (a->IsDynamicForm() && base && base->IsDynamicForm()) {
+            static auto* current = RE::TESForm::LookupByID<RE::TESFaction>(0x0005C84E);
+            if (!current || a->GetFactionRank(current, false) < 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     int FaeRole(RE::Actor* a_actor)

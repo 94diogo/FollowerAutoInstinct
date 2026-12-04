@@ -518,7 +518,7 @@ namespace fai::party
             if (a == p) {
                 return true;
             }
-            if (!a->IsPlayerTeammate()) {
+            if (!mcm::IsGroupMember(a)) {
                 return false;
             }
             const int c = mcm::ClassOf(a);
