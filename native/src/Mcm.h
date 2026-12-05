@@ -5,7 +5,7 @@
 // the ability lines (FAI_Say* topics, said through FAI_Native.Say) and the Papyrus natives.
 namespace fai::mcm
 {
-    inline constexpr const char* kVersion = "1.1.0";  // log and MCM
+    inline constexpr const char* kVersion = "1.1.1";  // log and MCM
 
     // class order everywhere: the FAE's
     enum Class : int

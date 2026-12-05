@@ -513,6 +513,12 @@ namespace fai::abilities
             return s;
         }
 
+        // the player or a follower of the group (not a summon, a thrall or a raised corpse)
+        bool InParty(RE::Actor* a, const Scene& s)
+        {
+            return a == s.player || std::find(s.followers.begin(), s.followers.end(), a) != s.followers.end();
+        }
+
         // same place as the player: not through a door, not in another worldspace
         bool SamePlace(RE::Actor* a, RE::PlayerCharacter* p)
         {
@@ -825,7 +831,9 @@ namespace fai::abilities
             float      worstPct = 2.0F;
             int        hurt = 0;
             for (auto* al : s.allies) {
-                if (Dist(al, f) > kReach) {
+                // (1.1.1) only the player and the group: never a summon or a raised corpse (it looked like healing
+                // an enemy, and a raised creature "down" is not a friend to lift)
+                if (Dist(al, f) > kReach || !InParty(al, s)) {
                     continue;
                 }
                 if (IsDown(al)) {
@@ -1036,7 +1044,7 @@ namespace fai::abilities
                 const float mx = al->GetActorValueMax(RE::ActorValue::kHealth);
                 const float hp = AV(al, RE::ActorValue::kHealth);
                 if (IsDown(al)) {
-                    if (g_now < st.reviveReady || !DownLongEnough(al)) {
+                    if (g_now < st.reviveReady || !DownLongEnough(al) || !InParty(al, s)) {
                         continue;
                     }
                     st.reviveReady = g_now + mcm::ReviveCooldown();
@@ -1393,7 +1401,7 @@ namespace fai::abilities
                     if (role == mcm::kHealer || role == mcm::kPaladin) {
                         const bool someoneDown = c == mcm::kHealer &&
                                                  std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) {
-                                                     return IsDown(al) && Dist(al, f) <= kReach && DownLongEnough(al);
+                                                     return IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach && DownLongEnough(al);
                                                  });
                         if (!someoneDown) {
                             // never more than the bar can hold beside the cost (a low-level follower still gets to use it)
