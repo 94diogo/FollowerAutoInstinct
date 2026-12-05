@@ -7,6 +7,7 @@
 #include "Proto.h"
 
 #include <mutex>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -44,6 +45,11 @@ namespace fai::abilities
         RE::BGSArtObject*     g_tankBurst = nullptr;     // Dragonborn 03D58E
         RE::TESEffectShader*  g_tauntMark = nullptr;     // Skyrim 06DE84 (taunted enemies)
         RE::BGSKeyword*       g_kwUndead = nullptr;      // Skyrim 013796
+        // (1.1) weaknesses come from The Dragonborn's Bestiary, as in the FAE: without it, any element
+        bool                  g_bestiary = false;        // Dragonborns Bestiary.esp loaded
+        RE::BGSKeyword*       g_kwVampire = nullptr;     // Skyrim 0A82BB
+        RE::TESRace*          g_raceAtroFlame = nullptr; // Skyrim 0131F5
+        RE::TESRace*          g_raceAtroFrost = nullptr; // Skyrim 0131F6
         RE::BGSKeyword*       g_kwBoss[3] = {};          // ActorTypeDragon, ActorTypeGiant, ActorTypeDLC1Boss
         RE::BGSLocationRefType* g_lrBoss[3] = {};        // Boss, DLC2Miniboss1, DLC2Miniboss2
 
@@ -136,33 +142,44 @@ namespace fai::abilities
             return false;
         }
 
-        // Element the target resists least; a tie goes to the class default (Mage frost, Spellsword shock).
-        int PickElement(RE::Actor* a_target, int a_tieDefault)
+        // (1.1) The element the creature is weak to (0 fire, 1 frost, 2 shock), the FAE's rules for the elements:
+        // undead, vampires and frost atronachs burn, flame atronachs freeze, and a negative resistance counts.
+        // -1 without The Dragonborn's Bestiary (the group knows no weaknesses without it) or with no weakness.
+        int WeaknessElem(RE::Actor* t)
         {
-            float r[3];
-            for (int i = 0; i < 3; ++i) {
-                r[i] = AV(a_target, kResistAV[i]);
+            if (!g_bestiary || !t) {
+                return -1;
             }
-            const float low = std::min({ r[0], r[1], r[2] });
-            if (std::abs(r[a_tieDefault] - low) < 0.01F) {
-                return a_tieDefault;
+            auto* race = t->GetRace();
+            if ((g_kwUndead && t->HasKeyword(g_kwUndead)) || (g_kwVampire && t->HasKeyword(g_kwVampire)) ||
+                (race && race == g_raceAtroFrost)) {
+                return 0;
             }
+            if (race && race == g_raceAtroFlame) {
+                return 1;
+            }
+            int   best = -1;
+            float low = 0.0F;
             for (int i = 0; i < 3; ++i) {
-                if (std::abs(r[i] - low) < 0.01F) {
-                    return i;
+                if (const float r = AV(t, kResistAV[i]); r < low) {
+                    low = r;
+                    best = i;
                 }
             }
-            return a_tieDefault;
+            return best;
         }
 
-        bool HasWeakness(RE::Actor* a)
+        int AnyElement()
         {
-            for (auto av : kResistAV) {
-                if (AV(a, av) < 0.0F) {
-                    return true;
-                }
-            }
-            return false;
+            static std::mt19937 rng{ std::random_device{}() };
+            return static_cast<int>(rng() % 3);
+        }
+
+        // the weakness with the Bestiary, else any element
+        int PickElement(RE::Actor* a_target)
+        {
+            const int w = WeaknessElem(a_target);
+            return w >= 0 ? w : AnyElement();
         }
 
         // Damage straight on the target, the amount sent as the magnitude (Round 4: the clean way).
@@ -248,25 +265,62 @@ namespace fai::abilities
         }
 
         // ------------------------------------------------------------- notices
-        void Notice(RE::Actor* a_actor, int a_line)
+        // (1.1) only the big moments get a notice (Fury, a boss marked, an Elemental Burst, a fallen ally lifted),
+        // as a line of the story; the rest is said by the follower only. Texts: FAI_Text* 8A8-8AF in the ESP.
+        enum NoticeText : int { kTxFury, kTxMark, kTxBurstMany, kTxBurstOne, kTxRevive, kTxElem0, kTxCount = kTxElem0 + 3 };
+        RE::BGSMessage* g_text[kTxCount] = {};
+
+        std::string TextOf(int a_text)
         {
-            if (!mcm::Notices() || !g_names[a_line]) {
+            const char* t = g_text[a_text] ? g_text[a_text]->GetFullName() : nullptr;
+            return t ? t : "";
+        }
+
+        std::string ActorName(RE::Actor* a)
+        {
+            const char* n = a ? a->GetDisplayFullName() : nullptr;
+            return n ? n : "";
+        }
+
+        void CutUtf8(std::string& s, std::size_t a_max)
+        {
+            if (s.size() <= a_max) {
                 return;
             }
-            std::string ability = g_names[a_line]->GetFullName();
-            const char* n = a_actor->GetDisplayFullName();
-            std::string name = n && *n ? n : "";
-            // <= 50 characters: the name gives way (UTF-8 safe cut)
-            const std::size_t room = ability.size() + 2 < 50 ? 50 - ability.size() - 2 : 0;
-            if (name.size() > room) {
-                std::size_t cut = room;
-                while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) {
-                    --cut;
-                }
-                name.resize(cut);
+            std::size_t cut = a_max;
+            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+                --cut;
             }
-            const std::string text = name.empty() ? ability : name + ": " + ability;
-            RE::SendHUDMessage::ShowHUDMessage(text.c_str());
+            s.resize(cut);
+        }
+
+        // %1 who, %2 the target (or a count), %3 the element; <= 50 characters: the target gives way first, then who
+        // (a count never gives way: a_keepTarget)
+        void Notice(int a_text, std::string a_who, std::string a_target = {}, const std::string& a_elem = {}, bool a_keepTarget = false)
+        {
+            std::string t = TextOf(a_text);
+            if (!mcm::Notices() || t.empty()) {
+                return;
+            }
+            constexpr std::size_t kMax = 50;
+            auto       place = [&](const char* a_tag, const std::string& a_val) {
+                if (auto p = t.find(a_tag); p != std::string::npos) {
+                    t.replace(p, 2, a_val);
+                }
+            };
+            place("%3", a_elem);
+            const std::size_t fixed = t.size() - (t.find("%1") != std::string::npos ? 2 : 0) - (t.find("%2") != std::string::npos ? 2 : 0);
+            const std::size_t room = fixed < kMax ? kMax - fixed : 0;
+            if (a_who.size() + a_target.size() > room) {
+                if (!a_keepTarget) {
+                    CutUtf8(a_target, room > a_who.size() ? room - a_who.size() : 0);
+                }
+                CutUtf8(a_target, room);
+                CutUtf8(a_who, room - a_target.size());
+            }
+            place("%1", a_who);
+            place("%2", a_target);
+            RE::SendHUDMessage::ShowHUDMessage(t.c_str());
         }
 
         // ---------------------------------------------------------------- state
@@ -284,6 +338,21 @@ namespace fai::abilities
             RE::ActorHandle bladeTarget;        // Spellsword: target when the blade was lit
         };
         std::unordered_map<RE::FormID, Follower> g_fol;
+
+        // (1.1) when each ally went down. With the FAE, its DLL stands a fallen follower up after its rescue
+        // heal: the Healer waits a moment before spending her ability on someone the FAE is lifting anyway.
+        std::unordered_map<RE::FormID, double> g_downSince;
+        constexpr double kFaeLiftGrace = 2.0;
+        constexpr float  kFaeHealReserve = 0.25F;  // of the magicka bar, for an FAE Healer or Paladin
+
+        bool DownLongEnough(RE::Actor* a)
+        {
+            if (!mcm::FaeInstalled() || a->IsPlayerRef()) {
+                return true;
+            }
+            auto it = g_downSince.find(a->GetFormID());
+            return it != g_downSince.end() && g_now - it->second >= kFaeLiftGrace;
+        }
 
         struct Applied
         {
@@ -308,6 +377,8 @@ namespace fai::abilities
             std::vector<Applied> applied;
             std::vector<std::pair<RE::ActorHandle, RE::ActorHandle>>   redirects;  // enemy -> ally it was sent to
             std::vector<std::pair<RE::ActorHandle, RE::TESEffectShader*>> shaders;  // DLL shaders, stopped if ended early
+            // Spellsword: the element without a known weakness (one per blade, not one per hit)
+            int bladeElem = 2;
             // Assassin
             double invisEnd = 0.0;
             bool   strikeUsed = false;
@@ -611,6 +682,9 @@ namespace fai::abilities
             st.marked = best->GetHandle();
             st.markedMaxHp = bestHp;
             spdlog::info("archer: {} marks {} (max hp {:.0f})", NameOf(f), NameOf(best), bestHp);
+            if (IsBoss(best)) {
+                Notice(kTxMark, ActorName(f), ActorName(best));
+            }
             g_active.push_back(std::move(a));
             return true;
         }
@@ -682,7 +756,7 @@ namespace fai::abilities
             if (!center || (bestN < 3 && !boss)) {
                 return false;
             }
-            const int   elem = PickElement(center, 1);
+            const int   elem = PickElement(center);
             const float dmg = 1.5F * AV(f, RE::ActorValue::kDestruction);
             if (dmg <= 0.0F || !g_elemSpell[elem]) {
                 return false;
@@ -709,6 +783,8 @@ namespace fai::abilities
             }
             spdlog::info("mage: {} {} burst on {} ({} enemies{}), {:.1f} each", NameOf(f), kElemName[elem], NameOf(center),
                 targets.size(), boss ? ", boss" : "", dmg);
+            Notice(boss ? kTxBurstOne : kTxBurstMany, ActorName(f), boss ? ActorName(center) : std::to_string(targets.size()),
+                TextOf(kTxElem0 + elem), !boss);
             return true;  // instant: nothing to keep
         }
 
@@ -724,8 +800,9 @@ namespace fai::abilities
             if (!weap || weap->IsBow() || weap->IsCrossbow() || weap->IsStaff() || weap->IsHandToHandMelee()) {
                 return false;
             }
-            // start of combat, or a new target with a weakness
-            const bool trigger = !st.usedThisCombat || (t->GetHandle() != st.bladeTarget && HasWeakness(t));
+            // start of combat, or a new target with a known weakness (only with the Bestiary: without it there is
+            // nothing to switch to, the blade keeps its element)
+            const bool trigger = !st.usedThisCombat || (t->GetHandle() != st.bladeTarget && WeaknessElem(t) >= 0);
             if (!trigger) {
                 return false;
             }
@@ -734,6 +811,7 @@ namespace fai::abilities
             a.owner = f->GetHandle();
             Cast(f, g_bladeSpell, f);
             AddApplied(a, f, g_bladeSpell, dur);
+            a.bladeElem = AnyElement();  // the element of every hit when the target has no known weakness
             st.bladeTarget = t->GetHandle();
             g_active.push_back(std::move(a));
             return true;
@@ -751,7 +829,7 @@ namespace fai::abilities
                     continue;
                 }
                 if (IsDown(al)) {
-                    if (canRevive && !down) {
+                    if (canRevive && !down && DownLongEnough(al)) {
                         down = al;
                     }
                     continue;
@@ -958,7 +1036,7 @@ namespace fai::abilities
                 const float mx = al->GetActorValueMax(RE::ActorValue::kHealth);
                 const float hp = AV(al, RE::ActorValue::kHealth);
                 if (IsDown(al)) {
-                    if (g_now < st.reviveReady) {
+                    if (g_now < st.reviveReady || !DownLongEnough(al)) {
                         continue;
                     }
                     st.reviveReady = g_now + mcm::ReviveCooldown();
@@ -972,7 +1050,7 @@ namespace fai::abilities
                     a.revived = al->GetHandle();
                     spdlog::info("healer: {} lifts {} hp {:.0f} -> {:.0f} (30% of {:.0f}), bleeding out now {}", NameOf(f), NameOf(al), hp,
                         AV(al, RE::ActorValue::kHealth), mx, IsDown(al));
-                    Notice(f, mcm::kLineRevive);
+                    Notice(kTxRevive, ActorName(f), ActorName(al));
                     mcm::SayLine(f, mcm::kLineRevive);
                     continue;
                 }
@@ -1097,6 +1175,12 @@ namespace fai::abilities
             g_names[i] = dh->LookupForm<RE::BGSMessage>(0x871 + static_cast<RE::FormID>(i), kPlugin);
             names += g_names[i] != nullptr;
         }
+        int texts = 0;
+        for (int i = 0; i < kTxCount; ++i) {
+            g_text[i] = dh->LookupForm<RE::BGSMessage>(0x8A8 + static_cast<RE::FormID>(i), kPlugin);
+            texts += g_text[i] != nullptr;
+        }
+        spdlog::info("notice texts {}/{} (e.g. '{}')", texts, static_cast<int>(kTxCount), TextOf(kTxFury));
         g_invisibility = spell(0x027EB6, "Skyrim.esm");
         g_stendarr = spell(0x0038B5, "Dawnguard.esm");
         g_summonMark2 = spell(0x87F, kPlugin);
@@ -1117,6 +1201,12 @@ namespace fai::abilities
         g_tankBurst = dh->LookupForm<RE::BGSArtObject>(0x03D58E, "Dragonborn.esm");
         g_tauntMark = dh->LookupForm<RE::TESEffectShader>(0x06DE84, "Skyrim.esm");
         g_kwUndead = dh->LookupForm<RE::BGSKeyword>(0x013796, "Skyrim.esm");
+        g_kwVampire = dh->LookupForm<RE::BGSKeyword>(0x0A82BB, "Skyrim.esm");
+        g_raceAtroFlame = dh->LookupForm<RE::TESRace>(0x0131F5, "Skyrim.esm");
+        g_raceAtroFrost = dh->LookupForm<RE::TESRace>(0x0131F6, "Skyrim.esm");
+        g_bestiary = dh->LookupLoadedModByName("Dragonborns Bestiary.esp") || dh->LookupLoadedLightModByName("Dragonborns Bestiary.esp");
+        spdlog::info("bestiary: {} (vampire {} atronachs {}{})", g_bestiary ? "installed, weaknesses from it" : "not installed, any element",
+            g_kwVampire != nullptr, g_raceAtroFlame != nullptr, g_raceAtroFrost != nullptr);
         g_kwBoss[0] = dh->LookupForm<RE::BGSKeyword>(0x035D59, "Skyrim.esm");
         g_kwBoss[1] = dh->LookupForm<RE::BGSKeyword>(0x10E984, "Skyrim.esm");
         g_kwBoss[2] = dh->LookupForm<RE::BGSKeyword>(0x01269F, "Dawnguard.esm");
@@ -1138,6 +1228,7 @@ namespace fai::abilities
         // main thread, no tick running: the redirect table is cleared by the prototype's load handler
         g_fol.clear();
         g_active.clear();
+        g_downSince.clear();
         g_lastAbility = -100.0;
         g_lastAbilityOwner = 0;
         g_lastReal = {};
@@ -1159,6 +1250,19 @@ namespace fai::abilities
         const Scene s = Look();
         if (!s.player) {
             return;
+        }
+
+        // (1.1) down since when (for the Healer and the FAE's own lift); out of the group: forgotten
+        for (auto it = g_downSince.begin(); it != g_downSince.end();) {
+            const bool here = std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) { return al->GetFormID() == it->first; });
+            it = here ? std::next(it) : g_downSince.erase(it);
+        }
+        for (auto* al : s.allies) {
+            if (IsDown(al)) {
+                g_downSince.try_emplace(al->GetFormID(), g_now);
+            } else {
+                g_downSince.erase(al->GetFormID());
+            }
         }
 
         // running abilities first: they end even with the mod turned off
@@ -1194,6 +1298,17 @@ namespace fai::abilities
                     it->second = c;
                     const char* from = mcm::FaeRole(f) >= 0 ? "FAE" : (c == mcm::DetectClass(f) ? "auto or MCM" : "MCM");
                     spdlog::info("class: {} ({:08X}) -> {} ({})", f->GetName(), f->GetFormID(), c, from);
+                }
+            }
+            // (1.1) the FAE's plan B for an Archer out of ammo, whenever it changes
+            static std::unordered_map<RE::FormID, int> lastPlan;
+            for (auto* f : s.followers) {
+                const int pl = mcm::ClassOf(f) == mcm::kArcher ? mcm::ArcherPlan(f) : mcm::kPlanBow;
+                auto [it, added] = lastPlan.try_emplace(f->GetFormID(), pl);
+                if (!added && it->second != pl) {
+                    it->second = pl;
+                    spdlog::info("archer plan: {} -> {}", NameOf(f), pl == mcm::kPlanSword ? "sword (melee)" :
+                                                                 pl == mcm::kPlanFallBack ? "falls back" : "bow");
                 }
             }
         }
@@ -1270,11 +1385,28 @@ namespace fai::abilities
                 const float cost = mcm::Cost(c);
                 const auto  pool = UsesStamina(c) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka;
                 const float have = AV(f, pool);
-                if (have < cost) {
+                // (1.1) a Healer or Paladin of the FAE also heals through the FAE (packages and scripts, all on
+                // magicka): the ability leaves a quarter of the bar for that, except to lift a fallen ally
+                float reserve = 0.0F;
+                if (!UsesStamina(c) && mcm::FaeInstalled()) {
+                    const int role = mcm::FaeRole(f);
+                    if (role == mcm::kHealer || role == mcm::kPaladin) {
+                        const bool someoneDown = c == mcm::kHealer &&
+                                                 std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) {
+                                                     return IsDown(al) && Dist(al, f) <= kReach && DownLongEnough(al);
+                                                 });
+                        if (!someoneDown) {
+                            // never more than the bar can hold beside the cost (a low-level follower still gets to use it)
+                            const float mx = f->GetActorValueMax(RE::ActorValue::kMagicka);
+                            reserve = std::clamp(kFaeHealReserve * mx, 0.0F, std::max(0.0F, mx - cost));
+                        }
+                    }
+                }
+                if (have < cost + reserve) {
                     if (g_now - st.waitLogged >= 10.0) {
                         st.waitLogged = g_now;
-                        spdlog::info("wait: {} class {} has {:.0f} {} of {:.0f}", NameOf(f), c, have,
-                            UsesStamina(c) ? "stamina" : "magicka", cost);
+                        spdlog::info("wait: {} class {} has {:.0f} {} of {:.0f} (+{:.0f} kept for the FAE's heals)", NameOf(f), c, have,
+                            UsesStamina(c) ? "stamina" : "magicka", cost, reserve);
                     }
                     continue;
                 }
@@ -1300,7 +1432,9 @@ namespace fai::abilities
                 g_lastAbilityOwner = f->GetFormID();
                 spdlog::info("ability: {} class {} (cost {:.0f} {}: {:.0f} -> {:.0f}, cooldown {:.0f} s, duration {:.0f} s)", NameOf(f), c,
                     cost, UsesStamina(c) ? "stamina" : "magicka", have, AV(f, pool), mcm::Cooldown(c), dur);
-                Notice(f, c);
+                if (c == mcm::kWarrior) {
+                    Notice(kTxFury, ActorName(f));
+                }
                 mcm::SayLine(f, c);
             }
         }
@@ -1345,6 +1479,7 @@ namespace fai::abilities
         }
         a->lastHitTarget = a_target;
         a->lastHit = real;
-        DealElement(f, t, PickElement(t, 2), 10.0F + AV(f, RE::ActorValue::kDestruction) / 5.0F, "blade");
+        const int w = WeaknessElem(t);
+        DealElement(f, t, w >= 0 ? w : a->bladeElem, 10.0F + AV(f, RE::ActorValue::kDestruction) / 5.0F, "blade");
     }
 }

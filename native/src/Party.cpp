@@ -522,6 +522,9 @@ namespace fai::party
                 return false;
             }
             const int c = mcm::ClassOf(a);
+            if (c == mcm::kArcher && mcm::ArcherPlan(a) == mcm::kPlanSword) {
+                return false;  // (1.1) out of ammo with the kit's sword: a melee fighter, the Tank doesn't cover her
+            }
             return c == mcm::kArcher || c == mcm::kMage || c == mcm::kHealer || c == mcm::kSummoner;
         }
 
@@ -566,7 +569,9 @@ namespace fai::party
             if (auto it = onIt.find(e); it != onIt.end()) {
                 s -= 15.0F * static_cast<float>(it->second);  // others already on it: spread out
             }
-            const bool farIsBetter = c == mcm::kArcher || c == mcm::kMage || c == mcm::kSummoner;
+            // (1.1) an Archer on her sword (FAE plan B) picks like a melee fighter
+            const bool archerSword = c == mcm::kArcher && mcm::ArcherPlan(f) == mcm::kPlanSword;
+            const bool farIsBetter = (c == mcm::kArcher && !archerSword) || c == mcm::kMage || c == mcm::kSummoner;
             if (farIsBetter) {
                 s += std::min(40.0F, 0.02F * d);
             } else {
@@ -601,7 +606,7 @@ namespace fai::party
                 }
                 break;
             case mcm::kArcher:
-                if (Ranged(e)) {
+                if (!archerSword && Ranged(e)) {
                     s += 35.0F;
                 }
                 break;
@@ -698,6 +703,11 @@ namespace fai::party
                     }
                 }
                 const int  c = byClass ? mcm::ClassOf(f) : -1;  // -1: no class preferences
+                // (1.1) an Archer falling back (FAE plan B: no ammo, no sword) is left alone, orders included
+                if (mcm::ClassOf(f) == mcm::kArcher && mcm::ArcherPlan(f) == mcm::kPlanFallBack) {
+                    DropPick(pick);
+                    continue;
+                }
                 RE::Actor* cur = nullptr;
                 if (pick.to) {
                     auto cp = pick.to.get();

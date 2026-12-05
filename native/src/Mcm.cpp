@@ -2,6 +2,8 @@
 
 #include "Mcm.h"
 
+#include <filesystem>
+
 #include "Party.h"
 
 namespace fai::mcm
@@ -71,6 +73,28 @@ namespace fai::mcm
         RE::BSFixedString GetVersionNative(RE::StaticFunctionTag*) { return kVersion; }
 
         RE::BSFixedString GetBlockerNative(RE::StaticFunctionTag*) { return party::Blocker(); }
+
+        // (1.1) optional mods for the MCM page: 0 Follower Auto Equip, 1 Fuz Ro D'oh, 2 The Dragonborn's Bestiary
+        bool ModInstalledNative(RE::StaticFunctionTag*, std::int32_t a_mod)
+        {
+            auto* dh = RE::TESDataHandler::GetSingleton();
+            auto  loaded = [&](std::string_view a_name) {
+                return dh && (dh->LookupLoadedModByName(a_name) || dh->LookupLoadedLightModByName(a_name));
+            };
+            switch (a_mod) {
+            case 0:
+                return loaded(kFaePlugin);
+            case 1:  // an SKSE DLL only, no plugin: found by its file, like the FAE does for FEC
+                {
+                    std::error_code ec;
+                    return std::filesystem::exists("Data/SKSE/Plugins/Fuz Ro D'oh.dll", ec);
+                }
+            case 2:
+                return loaded("Dragonborns Bestiary.esp");
+            default:
+                return false;
+            }
+        }
     }
 
     void ResolveForms()
@@ -118,6 +142,7 @@ namespace fai::mcm
         a_vm->RegisterFunction("FaeRole", "FAI_Native", FaeRoleNative);
         a_vm->RegisterFunction("GetVersion", "FAI_Native", GetVersionNative);
         a_vm->RegisterFunction("GetBlocker", "FAI_Native", GetBlockerNative);
+        a_vm->RegisterFunction("ModInstalled", "FAI_Native", ModInstalledNative);
         spdlog::info("papyrus natives registered (FAI_Native)");
         return true;
     }
@@ -213,6 +238,26 @@ namespace fai::mcm
             }
         }
         return -1;
+    }
+
+    bool FaeInstalled()
+    {
+        for (auto* f : g_faeRole) {
+            if (f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int ArcherPlan(RE::Actor* a_actor)
+    {
+        auto* fac = g_faeRole[kArcher];
+        if (!a_actor || !fac) {
+            return kPlanBow;
+        }
+        const auto r = a_actor->GetFactionRank(fac, false);
+        return (r == kPlanSword || r == kPlanFallBack) ? r : kPlanBow;
     }
 
     int ClassOf(RE::Actor* a_actor)
