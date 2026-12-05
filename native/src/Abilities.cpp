@@ -26,6 +26,7 @@ namespace fai::abilities
         RE::SpellItem*    g_summonMark = nullptr;     // 86F marker for the extra summon perk
         RE::SpellItem*    g_summonMark2 = nullptr;    // 87F second marker: one more slot (the two wolves)
         RE::BGSPerk*      g_summonPerk = nullptr;     // 870 +1 commanded actor while marked
+        RE::BGSPerk*      g_markedPerk = nullptr;     // 8A7 (1.0.2) weapon hits +25% on an enemy marked by the Archer
         RE::SpellItem*    g_bladeSpell = nullptr;     // 80C weapon glow
         RE::SpellItem*    g_elemSpell[3] = {};        // 803-805 fire, frost, shock damage
         RE::BGSExplosion* g_elemExp[3] = {};          // 806-808 visual + sound only
@@ -38,6 +39,8 @@ namespace fai::abilities
         RE::SpellItem*        g_summons[4] = {};
         RE::BGSHazard*        g_circle = nullptr;        // Skyrim 0B62EA CircleVitalityHazard (visual only)
         RE::TESEffectShader*  g_tankAspect = nullptr;    // Dragonborn 021734
+        RE::TESEffectShader*  g_warriorSteam = nullptr;  // (1.0.2) Skyrim 10FDF9 SteamFXShader: steam off the body (fai_gu9)
+        RE::BGSSoundDescriptorForm* g_warriorSound = nullptr;  // Dragonborn 03BD26 MAGPowerRacialBerserkerFire
         RE::BGSArtObject*     g_tankBurst = nullptr;     // Dragonborn 03D58E
         RE::TESEffectShader*  g_tauntMark = nullptr;     // Skyrim 06DE84 (taunted enemies)
         RE::BGSKeyword*       g_kwUndead = nullptr;      // Skyrim 013796
@@ -272,6 +275,7 @@ namespace fai::abilities
             double          ready = 0.0;        // cooldown over at
             double          reviveReady = 0.0;  // Healer: lifting a fallen ally
             double          waitLogged = -100.0;
+            double          skipLogged = -100.0;  // why no ability, at most every 10 s in combat
             bool            inCombat = false;
             double          outSince = -1.0;  // out of combat since (a dying target makes it flicker)
             bool            usedThisCombat = false;
@@ -456,6 +460,26 @@ namespace fai::abilities
         // Each Try* checks its own trigger and, when it fires, does the ability and returns true.
         // Cost and cooldown are handled by the caller.
 
+        // (1.0.2) the Marked Shot perk: the player keeps it in the save (Actor::AddPerk works on the player);
+        // an NPC's perks live on the base (Actor::AddPerk does nothing there), so only this perk's entries are
+        // applied, as for the summoner's perk. It only acts on an enemy with the mark on, so it can stay.
+        void GiveMarkedPerk(RE::Actor* a)
+        {
+            if (!g_markedPerk || !a || a->HasPerk(g_markedPerk)) {
+                return;
+            }
+            if (a->IsPlayerRef()) {
+                a->AddPerk(g_markedPerk, 0);
+            } else if (auto* base = a->GetActorBase(); base && base->AddPerk(g_markedPerk, 1)) {
+                for (auto* entry : g_markedPerk->perkEntries) {
+                    if (entry) {
+                        entry->ApplyPerkEntry(a);
+                    }
+                }
+            }
+            spdlog::info("archer: marked-shot perk on {} -> has {}", NameOf(a), a->HasPerk(g_markedPerk));
+        }
+
         bool TryTank(RE::Actor* f, Follower&, const Scene& s, float dur)
         {
             if (!proto::HookReady()) {
@@ -523,6 +547,20 @@ namespace fai::abilities
             a.owner = f->GetHandle();
             Cast(f, g_warriorSpell, f);
             AddApplied(a, f, g_warriorSpell, dur);
+            // (1.0.2, the author 05/12: "fai_gu9 escolhido") steam off the body while the Fury lasts, Berserker sound
+            if (g_warriorSteam) {
+                f->ApplyEffectShader(g_warriorSteam, dur);
+                a.shaders.emplace_back(f->GetHandle(), g_warriorSteam);
+            }
+            if (auto* am = RE::BSAudioManager::GetSingleton(); am && g_warriorSound) {
+                RE::BSSoundHandle h;
+                if (am->GetSoundHandle(h, g_warriorSound)) {
+                    if (auto* node = f->Get3D()) {
+                        h.SetObjectToFollow(node);
+                    }
+                    h.Play();
+                }
+            }
             g_active.push_back(std::move(a));
             return true;
         }
@@ -563,6 +601,11 @@ namespace fai::abilities
             Active a;
             a.cls = mcm::kArcher;
             a.owner = f->GetHandle();
+            // (1.0.2) whoever hits the marked one hits harder: the player and every member carry the perk
+            GiveMarkedPerk(s.player);
+            for (auto* m : s.followers) {
+                GiveMarkedPerk(m);
+            }
             Cast(f, g_archerSpell, best);
             AddApplied(a, best, g_archerSpell, dur);
             st.marked = best->GetHandle();
@@ -1043,6 +1086,7 @@ namespace fai::abilities
         g_paladinSpell = spell(0x86D, kPlugin);
         g_summonMark = spell(0x86F, kPlugin);
         g_summonPerk = dh->LookupForm<RE::BGSPerk>(0x870, kPlugin);
+        g_markedPerk = dh->LookupForm<RE::BGSPerk>(0x8A7, kPlugin);
         g_bladeSpell = spell(0x80C, kPlugin);
         for (int i = 0; i < 3; ++i) {
             g_elemSpell[i] = spell(0x803 + i, kPlugin);
@@ -1066,6 +1110,10 @@ namespace fai::abilities
         }
         g_circle = dh->LookupForm<RE::BGSHazard>(0x0B62EA, "Skyrim.esm");
         g_tankAspect = dh->LookupForm<RE::TESEffectShader>(0x021734, "Dragonborn.esm");
+        g_warriorSteam = dh->LookupForm<RE::TESEffectShader>(0x10FDF9, "Skyrim.esm");
+        if (auto* marker = dh->LookupForm<RE::TESSound>(0x03BD26, "Dragonborn.esm")) {  // a SOUN marker: play its descriptor
+            g_warriorSound = marker->descriptor;
+        }
         g_tankBurst = dh->LookupForm<RE::BGSArtObject>(0x03D58E, "Dragonborn.esm");
         g_tauntMark = dh->LookupForm<RE::TESEffectShader>(0x06DE84, "Skyrim.esm");
         g_kwUndead = dh->LookupForm<RE::BGSKeyword>(0x013796, "Skyrim.esm");
@@ -1076,11 +1124,11 @@ namespace fai::abilities
         g_lrBoss[1] = dh->LookupForm<RE::BGSLocationRefType>(0x0206B4, "Dragonborn.esm");
         g_lrBoss[2] = dh->LookupForm<RE::BGSLocationRefType>(0x01D4CC, "Dragonborn.esm");
         spdlog::info("abilities forms: tank {} warrior {} archer {} assassin {} paladin {} mark {} perk {} blade {} elems {}{}{} "
-                     "names {}/10 | invis {} stendarr {} summons {}/4 mark2 {} circle {} aspect {} burst {} taunt mark {} undead {} boss kw {}{}{} loc {}{}{}",
+                     "names {}/10 | invis {} stendarr {} summons {}/4 mark2 {} marked perk {} fury fx {}{} circle {} aspect {} burst {} taunt mark {} undead {} boss kw {}{}{} loc {}{}{}",
             g_tankSpell != nullptr, g_warriorSpell != nullptr, g_archerSpell != nullptr, g_assassinSpell != nullptr,
             g_paladinSpell != nullptr, g_summonMark != nullptr, g_summonPerk != nullptr, g_bladeSpell != nullptr,
             g_elemSpell[0] != nullptr, g_elemSpell[1] != nullptr, g_elemSpell[2] != nullptr, names, g_invisibility != nullptr,
-            g_stendarr != nullptr, summonsFound, g_summonMark2 != nullptr, g_circle != nullptr, g_tankAspect != nullptr, g_tankBurst != nullptr,
+            g_stendarr != nullptr, summonsFound, g_summonMark2 != nullptr, g_markedPerk != nullptr, g_warriorSteam != nullptr, g_warriorSound != nullptr, g_circle != nullptr, g_tankAspect != nullptr, g_tankBurst != nullptr,
             g_tauntMark != nullptr, g_kwUndead != nullptr, g_kwBoss[0] != nullptr, g_kwBoss[1] != nullptr, g_kwBoss[2] != nullptr,
             g_lrBoss[0] != nullptr, g_lrBoss[1] != nullptr, g_lrBoss[2] != nullptr);
     }
@@ -1150,10 +1198,22 @@ namespace fai::abilities
             }
         }
 
+        {
+            static double offLogged = -100.0;
+            if (!mcm::Enabled() && s.player->IsInCombat() && g_now - offLogged >= 10.0) {
+                offLogged = g_now;
+                spdlog::info("skip: the mod is turned off in the MCM");
+            }
+        }
         if (mcm::Enabled()) {
             for (auto* f : s.followers) {
                 auto& st = g_fol[f->GetFormID()];
                 if (!f->IsInCombat()) {
+                    if (s.player->IsInCombat() && g_now - st.skipLogged >= 10.0) {
+                        st.skipLogged = g_now;
+                        spdlog::info("skip: {} not in combat while the player is (enemies {}, down {}, hp {:.0f}%)", NameOf(f),
+                            s.enemies.size(), IsDown(f), HpPct(f) * 100.0F);
+                    }
                     if (st.outSince < 0.0) {
                         st.outSince = g_now;
                     }
@@ -1170,17 +1230,40 @@ namespace fai::abilities
                     st.markedMaxHp = 0.0F;
                     st.bladeTarget = {};
                 }
-                if (IsDown(f) || g_now < st.ready || ActiveOf(f->GetFormID()) || !SamePlace(f, s.player)) {
+                const bool logSkip = g_now - st.skipLogged >= 10.0;
+                auto       skip = [&](const char* why) {
+                    if (logSkip) {
+                        st.skipLogged = g_now;
+                        spdlog::info("skip: {} class {} {} (enemies {}, hp {:.0f}%)", NameOf(f), mcm::ClassOf(f), why, s.enemies.size(),
+                            HpPct(f) * 100.0F);
+                    }
+                };
+                if (IsDown(f)) {
+                    skip("down");
+                    continue;
+                }
+                if (g_now < st.ready) {
+                    skip("cooldown");
+                    continue;
+                }
+                if (ActiveOf(f->GetFormID())) {
+                    skip("ability running");
+                    continue;
+                }
+                if (!SamePlace(f, s.player)) {
+                    skip("other place");
                     continue;
                 }
                 const int c = mcm::ClassOf(f);
                 if (c < 0 || c >= mcm::kClassCount || !mcm::ClassOn(c)) {
+                    skip("class off");
                     continue;
                 }
                 if (g_now - g_lastAbility < kGapSeconds && g_lastAbilityOwner != f->GetFormID()) {
                     continue;
                 }
                 if (party::HoldAbilities()) {
+                    skip("hold order");
                     continue;  // order "hold"
                 }
                 // the cost is checked before the trigger work, paid only when it fires
@@ -1198,6 +1281,7 @@ namespace fai::abilities
                 const float dur = mcm::Duration(c);
                 const auto  before = g_active.size();
                 if (!kTry[c](f, st, s, dur)) {
+                    skip("no trigger");
                     continue;
                 }
                 if (g_active.size() > before) {
