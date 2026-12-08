@@ -282,16 +282,25 @@ namespace fai::abilities
             return n ? n : "";
         }
 
-        void CutUtf8(std::string& s, std::size_t a_max)
+        // characters, not bytes (accents take two bytes in UTF-8)
+        std::size_t Utf8Len(const std::string& s)
         {
-            if (s.size() <= a_max) {
-                return;
+            std::size_t n = 0;
+            for (unsigned char c : s) {
+                n += (c & 0xC0) != 0x80 ? 1 : 0;
             }
-            std::size_t cut = a_max;
-            while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
-                --cut;
+            return n;
+        }
+
+        void CutUtf8(std::string& s, std::size_t a_maxChars)
+        {
+            std::size_t chars = 0;
+            for (std::size_t i = 0; i < s.size(); ++i) {
+                if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80 && chars++ == a_maxChars) {
+                    s.resize(i);
+                    return;
+                }
             }
-            s.resize(cut);
         }
 
         // %1 who, %2 the target (or a count), %3 the element; <= 50 characters: the target gives way first, then who
@@ -309,14 +318,15 @@ namespace fai::abilities
                 }
             };
             place("%3", a_elem);
-            const std::size_t fixed = t.size() - (t.find("%1") != std::string::npos ? 2 : 0) - (t.find("%2") != std::string::npos ? 2 : 0);
+            const std::size_t fixed = Utf8Len(t) - (t.find("%1") != std::string::npos ? 2 : 0) - (t.find("%2") != std::string::npos ? 2 : 0);
             const std::size_t room = fixed < kMax ? kMax - fixed : 0;
-            if (a_who.size() + a_target.size() > room) {
+            if (Utf8Len(a_who) + Utf8Len(a_target) > room) {
+                const std::size_t who = Utf8Len(a_who);
                 if (!a_keepTarget) {
-                    CutUtf8(a_target, room > a_who.size() ? room - a_who.size() : 0);
+                    CutUtf8(a_target, room > who ? room - who : 0);
                 }
                 CutUtf8(a_target, room);
-                CutUtf8(a_who, room - a_target.size());
+                CutUtf8(a_who, room - Utf8Len(a_target));
             }
             place("%1", a_who);
             place("%2", a_target);
@@ -336,7 +346,11 @@ namespace fai::abilities
             RE::ActorHandle marked;             // Archer: last marked enemy
             float           markedMaxHp = 0.0F;
             RE::ActorHandle bladeTarget;        // Spellsword: target when the blade was lit
+            int             markRetries = 0;    // Archer: marks that did not take this combat
+            RE::ActorHandle markFailed;         // Archer: the enemy the last mark did not take on (skipped on the retry)
         };
+        constexpr double kMarkRetrySeconds = 5.0;
+        constexpr int    kMarkRetryMax = 2;
         std::unordered_map<RE::FormID, Follower> g_fol;
 
         // (1.1) when each ally went down. With the FAE, its DLL stands a fallen follower up after its rescue
@@ -661,6 +675,9 @@ namespace fai::abilities
                 if (st.usedThisCombat && mx <= st.markedMaxHp) {
                     break;  // nobody stronger than the marked one: no trigger
                 }
+                if (e->GetHandle() == st.markFailed) {
+                    continue;  // the mark did not take on this one: the next strongest
+                }
                 if (Sees(f, e)) {
                     best = e;
                     bestHp = mx;
@@ -695,6 +712,20 @@ namespace fai::abilities
             return true;
         }
 
+        bool TauntedByTank(RE::ActorHandle a_enemy)
+        {
+            for (auto& act : g_active) {
+                if (act.cls == mcm::kTank) {
+                    for (auto& [enemy, to] : act.redirects) {
+                        if (enemy == a_enemy) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
         bool TryAssassin(RE::Actor* f, Follower&, const Scene& s, float dur)
         {
             int onMe = 0;
@@ -716,8 +747,8 @@ namespace fai::abilities
             }
             // enemies on the Assassin lose it: each one is sent to the nearest other ally
             for (auto* e : s.enemies) {
-                if (TargetOf(e) != f) {
-                    continue;
+                if (TargetOf(e) != f || TauntedByTank(e->GetHandle())) {
+                    continue;  // a Tank's taunt already holds it: overwriting would end the taunt early
                 }
                 RE::Actor* to = nullptr;
                 float      toD = 1e30F;
@@ -753,7 +784,8 @@ namespace fai::abilities
                 for (auto* o : s.enemies) {
                     n += Dist(o, e) <= kBurstRadius ? 1 : 0;
                 }
-                if (n > bestN && Sees(f, e)) {
+                // line of sight is costly: only for a group that could fire (3+) or the lone enemy
+                if (n > bestN && (n >= 3 || s.enemies.size() == 1) && Sees(f, e)) {
                     bestN = n;
                     center = e;
                 }
@@ -1107,6 +1139,25 @@ namespace fai::abilities
                     if (!ap.gaveUp) {
                         ap.gaveUp = true;
                         spdlog::warn("ability: {} never showed up in 2 s, the ESP duration stays", ap.spell->GetName());
+                        // (1.1.2) the mark did not take (a ward, a resistance): give the cost back and let her
+                        // try again in a few seconds, on whoever is strongest then
+                        // (a target that died or vanished in those 2 s is not a failure: no refund, no retry)
+                        auto       mt = ap.target.get();
+                        const bool targetGone = !mt || mt->IsDead() || !mt->Is3DLoaded();
+                        if (a.cls == mcm::kArcher && !targetGone && g_fol[a.ownerId].markRetries < kMarkRetryMax) {
+                            auto& st = g_fol[a.ownerId];
+                            ++st.markRetries;
+                            st.markFailed = ap.target;
+                            st.usedThisCombat = false;
+                            st.marked = {};
+                            st.markedMaxHp = 0.0F;
+                            st.ready = g_now + kMarkRetrySeconds;
+                            if (const float cost = mcm::Cost(a.cls); cost > 0.0F) {
+                                f->AsActorValueOwner()->RestoreActorValue(UsesStamina(a.cls) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka, cost);
+                            }
+                            Finish(a, "mark did not take, retry", true);
+                            return false;
+                        }
                     }
                     continue;
                 }
@@ -1328,7 +1379,11 @@ namespace fai::abilities
                 spdlog::info("skip: the mod is turned off in the MCM");
             }
         }
-        if (mcm::Enabled()) {
+        if (!mcm::Enabled()) {
+            for (auto& [id, st] : g_fol) {
+                st.inCombat = false;  // turned back on mid-fight: that fight counts as new (opening triggers fire)
+            }
+        } else {
             for (auto* f : s.followers) {
                 auto& st = g_fol[f->GetFormID()];
                 if (!f->IsInCombat()) {
@@ -1352,6 +1407,8 @@ namespace fai::abilities
                     st.marked = {};
                     st.markedMaxHp = 0.0F;
                     st.bladeTarget = {};
+                    st.markRetries = 0;
+                    st.markFailed = {};
                 }
                 const bool logSkip = g_now - st.skipLogged >= 10.0;
                 auto       skip = [&](const char* why) {
