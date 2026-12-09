@@ -16,5 +16,6 @@ namespace fai::proto
     void Redirect(RE::ActorHandle a_enemy, RE::ActorHandle a_to);    // the enemy's target choice becomes a_to
     void Unredirect(RE::ActorHandle a_enemy, RE::ActorHandle a_to);  // only if it still points to a_to
     bool FightsWith(RE::Actor* a_enemy, RE::ActorHandle a_who);      // a_who is among the enemy's combat targets
+    void RefreshRedirects();                                         // each tick: re-checks the redirects against the combat groups
     void StopShader(RE::ActorHandle a_actor, RE::TESEffectShader* a_shader);
 }

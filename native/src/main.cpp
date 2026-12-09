@@ -1,6 +1,7 @@
 #include "PCH.h"
 
 #include "Mcm.h"
+#include "Party.h"
 #include "Proto.h"
 #include "Wheel.h"
 
@@ -31,7 +32,11 @@ namespace
             fai::proto::OnDataLoaded();
             break;
         case SKSE::MessagingInterface::kPreLoadGame:
+            fai::party::RestoreStyles("load");
             fai::proto::OnPreLoad();
+            break;
+        case SKSE::MessagingInterface::kSaveGame:
+            fai::party::RestoreStyles("save");  // the next tick puts the class style back
             break;
         case SKSE::MessagingInterface::kPostLoadGame:
         case SKSE::MessagingInterface::kNewGame:

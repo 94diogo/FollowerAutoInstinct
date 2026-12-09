@@ -27,8 +27,11 @@ namespace fai::party
         constexpr RE::FormID kOrderNames = 0x897;  // attack, to me, hold, reset, no target
         constexpr RE::FormID kWheelKey = 0x89C, kWheelPad = 0x89D, kDirectKeys = 0x89E, kWheelSlow = 0x89F;
         constexpr RE::FormID kWheelNames = 0x8A0;  // attack, to me, hold, reset, title
+        constexpr RE::FormID kStyleOn = 0x8B0, kStyleFirst = 0x8B1;  // (1.1.3) combat style by class, 9 styles
 
         RE::TESGlobal* g_targetOn = nullptr;
+        RE::TESGlobal*      g_styleOn = nullptr;
+        RE::TESCombatStyle* g_classStyle[mcm::kClassCount] = {};
         RE::TESGlobal* g_keys[9] = {};
         RE::TESGlobal* g_balOn = nullptr;
         RE::TESGlobal* g_balWeight = nullptr;
@@ -52,6 +55,84 @@ namespace fai::party
         constexpr float kDefKeys[9] = { 0x23, 0x2F, 0x30, 0x31, 274, 266, 267, 268, 269 };
 
         float Get(const RE::TESGlobal* g, float def) { return g ? g->value : def; }
+
+        // (1.1.3) combat style by class, on the follower's base (main thread). Base forms are not in the save and
+        // keep their changes across loads in one session, so the original goes back on save, on load and when the
+        // follower leaves. If another mod changes the style after us, it wins: we never touch that base again.
+        struct StyleState
+        {
+            RE::TESCombatStyle* orig = nullptr;
+            RE::TESCombatStyle* set = nullptr;  // ours, while it is on the base
+            bool                foreign = false;
+        };
+        std::unordered_map<RE::FormID, StyleState> g_style;  // NPC base -> state
+
+        void PutBack(RE::FormID a_base, StyleState& a_st, const char* a_why)
+        {
+            auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(a_base);
+            if (npc && a_st.set && !a_st.foreign) {
+                if (npc->combatStyle == a_st.set) {
+                    npc->combatStyle = a_st.orig;
+                    spdlog::info("style: {} back to {:08X} ({})", npc->GetName(), a_st.orig ? a_st.orig->GetFormID() : 0, a_why);
+                } else {
+                    a_st.foreign = true;  // another mod changed it meanwhile (e.g. during a fight): theirs stays
+                    spdlog::info("style: {} changed by another mod, left alone ({})", npc->GetName(), a_why);
+                }
+            }
+            a_st.set = nullptr;
+        }
+
+        void UpdateStyles(const std::vector<RE::Actor*>& a_followers)
+        {
+            const bool on = mcm::Enabled() && Get(g_styleOn, 1.0F) != 0.0F && !*g_blocker;
+            std::unordered_set<RE::FormID> here;
+            for (auto* f : a_followers) {
+                auto* npc = f ? f->GetActorBase() : nullptr;
+                if (!npc || !npc->IsUnique() || !mcm::IsGroupMember(f)) {
+                    continue;  // a shared base would change every copy of that NPC
+                }
+                here.insert(npc->GetFormID());
+                if (f->IsInCombat()) {
+                    continue;  // the style is read when a fight starts: change it between fights
+                }
+                auto& st = g_style[npc->GetFormID()];
+                if (st.foreign) {
+                    continue;
+                }
+                if (st.set && npc->combatStyle != st.set) {
+                    st.foreign = true;
+                    st.set = nullptr;
+                    spdlog::info("style: {} changed by another mod ({:08X}), left alone", f->GetName(),
+                        npc->combatStyle ? npc->combatStyle->GetFormID() : 0);
+                    continue;
+                }
+                const int           c = mcm::ClassNow(f);
+                RE::TESCombatStyle* want = on && c >= 0 && c < mcm::kClassCount ? g_classStyle[c] : nullptr;
+                if (want == st.set) {
+                    continue;
+                }
+                if (!want) {
+                    PutBack(npc->GetFormID(), st, "option off");
+                    continue;
+                }
+                if (!st.set) {
+                    st.orig = npc->combatStyle;
+                }
+                npc->combatStyle = want;
+                st.set = want;
+                spdlog::info("style: {} fights as class {} (style {:08X}, own {:08X})", f->GetName(), c, want->GetFormID(),
+                    st.orig ? st.orig->GetFormID() : 0);
+            }
+            for (auto it = g_style.begin(); it != g_style.end();) {
+                if (here.contains(it->first)) {
+                    ++it;
+                    continue;
+                }
+                PutBack(it->first, it->second, "left the group");
+                it = it->second.foreign ? std::next(it) : g_style.erase(it);  // keep: never fight that mod again
+            }
+        }
+
         int   Key(int i) { return static_cast<int>(Get(g_keys[i], kDefKeys[i])); }
 
         std::string NameOf(RE::Actor* a)
@@ -521,7 +602,7 @@ namespace fai::party
             if (!mcm::IsGroupMember(a)) {
                 return false;
             }
-            const int c = mcm::ClassOf(a);
+            const int c = mcm::ClassNow(a);
             if (c == mcm::kArcher && mcm::ArcherPlan(a) == mcm::kPlanSword) {
                 return false;  // (1.1) out of ammo with the kit's sword: a melee fighter, the Tank doesn't cover her
             }
@@ -702,9 +783,9 @@ namespace fai::party
                         ++onIt[t];
                     }
                 }
-                const int  c = byClass ? mcm::ClassOf(f) : -1;  // -1: no class preferences
+                const int  c = byClass ? mcm::ClassNow(f) : -1;  // -1: no class preferences
                 // (1.1) an Archer falling back (FAE plan B: no ammo, no sword) is left alone, orders included
-                if (mcm::ClassOf(f) == mcm::kArcher && mcm::ArcherPlan(f) == mcm::kPlanFallBack) {
+                if (mcm::ClassNow(f) == mcm::kArcher && mcm::ArcherPlan(f) == mcm::kPlanFallBack) {
                     DropPick(pick);
                     continue;
                 }
@@ -860,6 +941,13 @@ namespace fai::party
         }
         auto glob = [&](RE::FormID id) { return dh->LookupForm<RE::TESGlobal>(id, kPlugin); };
         g_targetOn = glob(kTargetOn);
+        g_styleOn = glob(kStyleOn);
+        int styles = 0;
+        for (int c = 0; c < mcm::kClassCount; ++c) {
+            g_classStyle[c] = dh->LookupForm<RE::TESCombatStyle>(kStyleFirst + static_cast<RE::FormID>(c), kPlugin);
+            styles += g_classStyle[c] != nullptr;
+        }
+        spdlog::info("party forms: style option {} styles {}/9", g_styleOn != nullptr, styles);
         int keys = 0;
         for (int i = 0; i < 9; ++i) {
             g_keys[i] = glob(kKeyFirst + static_cast<RE::FormID>(i));
@@ -980,6 +1068,16 @@ namespace fai::party
         }
         UpdateTargets(a_player, a_followers, a_enemies);
         UpdateBalance(a_player, a_followers, a_enemies);
+        UpdateStyles(a_followers);
+    }
+
+    void RestoreStyles(const char* a_why)
+    {
+        // the entries stay (only the "another mod" ones matter after this): the next tick sees the followers again
+        for (auto it = g_style.begin(); it != g_style.end();) {
+            PutBack(it->first, it->second, a_why);
+            it = it->second.foreign ? std::next(it) : g_style.erase(it);
+        }
     }
 
     bool HoldAbilities() { return g_hold; }

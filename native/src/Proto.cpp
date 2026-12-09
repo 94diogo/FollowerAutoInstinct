@@ -268,9 +268,17 @@ namespace fai::proto
         // true and writing the controller/actor handles were both overwritten by this
         // choice within a frame, so the choice itself is what has to change.
         // May run on AI worker threads: the table is read under a shared lock and only
-        // the main thread writes it.
-        std::shared_mutex                                 g_redirectLock;
-        std::unordered_map<std::uint32_t, RE::ActorHandle> g_redirect;  // enemy handle -> tank
+        // the main thread writes it. The hook never reads the engine's combat group: whether the
+        // new target is among the group's targets is checked on the main thread, under the group's
+        // own lock, when the redirect is set and on every tick (RefreshRedirects).
+        struct RedirectEntry
+        {
+            RE::ActorHandle enemy;
+            RE::ActorHandle to;
+            bool            inTargets = false;
+        };
+        std::shared_mutex                                g_redirectLock;
+        std::unordered_map<std::uint32_t, RedirectEntry> g_redirect;  // enemy handle -> where it goes
         std::atomic<std::uint64_t>                        g_hookCalls{ 0 };
         std::atomic<std::uint64_t>                        g_hookOurs{ 0 };
         std::atomic<std::uint64_t>                        g_hookRedirected{ 0 };
@@ -283,18 +291,25 @@ namespace fai::proto
             return *reinterpret_cast<RE::CombatController**>(static_cast<std::byte*>(a_selector) + 0x10);
         }
 
-        bool InGroupTargets(RE::CombatController* a_cc, const RE::ActorHandle& a_tank)
+        // Main thread only. a_who is among the targets of a_enemy's combat group; read under the
+        // group's own lock (an AI thread may be updating it). Never called from the hook.
+        bool GroupHasTarget(RE::Actor* a_enemy, const RE::ActorHandle& a_who)
         {
-            auto* grp = a_cc->combatGroup;
+            auto* cc = a_enemy ? a_enemy->GetActorRuntimeData().combatController : nullptr;
+            auto* grp = cc ? cc->combatGroup : nullptr;
             if (!grp) {
                 return false;
             }
+            grp->lock.LockForRead();
+            bool found = false;
             for (auto& t : grp->targets) {
-                if (t.targetHandle == a_tank) {
-                    return true;
+                if (t.targetHandle == a_who) {
+                    found = true;
+                    break;
                 }
             }
-            return false;
+            grp->lock.UnlockForRead();
+            return found;
         }
 
         struct SelectTargetHook
@@ -311,6 +326,7 @@ namespace fai::proto
                     return result;
                 }
                 RE::ActorHandle tank;
+                bool            inTargets = false;
                 {
                     std::shared_lock lock(g_redirectLock);
                     if (g_redirect.empty()) {
@@ -320,14 +336,15 @@ namespace fai::proto
                     if (it == g_redirect.end()) {
                         return result;
                     }
-                    tank = it->second;
+                    tank = it->second.to;
+                    inTargets = it->second.inTargets;
                 }
                 g_hookOurs.fetch_add(1, std::memory_order_relaxed);
                 if (*a_out == tank) {
                     return result;
                 }
                 auto tankPtr = tank.get();
-                if (!tankPtr || tankPtr->IsDead() || !InGroupTargets(cc, tank)) {
+                if (!inTargets || !tankPtr || tankPtr->IsDead() || !tankPtr->IsInCombat()) {
                     g_hookRefused.fetch_add(1, std::memory_order_relaxed);
                     return result;
                 }
@@ -346,10 +363,13 @@ namespace fai::proto
             spdlog::info("hook: combat target selector installed");
         }
 
+        // main thread only (it reads the enemy's combat group under the group's lock)
         void SetRedirect(const RE::ActorHandle& a_enemy, const RE::ActorHandle& a_tank)
         {
+            auto       ptr = a_enemy.get();
+            const bool in = GroupHasTarget(ptr.get(), a_tank);  // outside our lock: never both locks at once
             std::unique_lock lock(g_redirectLock);
-            g_redirect[a_enemy.native_handle()] = a_tank;
+            g_redirect[a_enemy.native_handle()] = { a_enemy, a_tank, in };
         }
 
         void RemoveRedirect(const RE::ActorHandle& a_enemy, const RE::ActorHandle& a_to)
@@ -357,7 +377,7 @@ namespace fai::proto
             // only while it still points where this skill sent it (the Tank or the Assassin may have changed it)
             std::unique_lock lock(g_redirectLock);
             const auto it = g_redirect.find(a_enemy.native_handle());
-            if (it != g_redirect.end() && it->second.native_handle() == a_to.native_handle()) {
+            if (it != g_redirect.end() && it->second.to.native_handle() == a_to.native_handle()) {
                 g_redirect.erase(it);
             }
         }
@@ -472,8 +492,7 @@ namespace fai::proto
                     g_taunt.lost++;
                     spdlog::info("taunt: {} left the tank for {} ({} ms)", e.name, NameOf(cur.get()), ms);
                 }
-                auto* cc = enemy->GetActorRuntimeData().combatController;
-                if (!e.addedToFight && cc && !InGroupTargets(cc, g_taunt.tank)) {
+                if (!e.addedToFight && enemy->GetActorRuntimeData().combatController && !GroupHasTarget(enemy, g_taunt.tank)) {
                     e.addedToFight = true;
                     const bool ok = enemy->StartCombat(tank);
                     spdlog::info("taunt: {} did not have the tank among its targets: StartCombat -> {}", e.name, ok);
@@ -1532,24 +1551,33 @@ namespace fai::proto
 
     void Unredirect(RE::ActorHandle a_enemy, RE::ActorHandle a_to) { RemoveRedirect(a_enemy, a_to); }
 
-    bool FightsWith(RE::Actor* a_enemy, RE::ActorHandle a_who)
+    void RefreshRedirects()
     {
-        auto* cc = a_enemy ? a_enemy->GetActorRuntimeData().combatController : nullptr;
-        auto* grp = cc ? cc->combatGroup : nullptr;
-        if (!grp) {
-            return false;
-        }
-        grp->lock.LockForRead();  // main thread: the group may be updated by an AI thread meanwhile
-        bool found = false;
-        for (auto& t : grp->targets) {
-            if (t.targetHandle == a_who) {
-                found = true;
-                break;
+        std::vector<RedirectEntry> copy;
+        {
+            std::shared_lock lock(g_redirectLock);
+            if (g_redirect.empty()) {
+                return;
+            }
+            copy.reserve(g_redirect.size());
+            for (auto& [k, v] : g_redirect) {
+                copy.push_back(v);
             }
         }
-        grp->lock.UnlockForRead();
-        return found;
+        for (auto& e : copy) {
+            auto ptr = e.enemy.get();
+            e.inTargets = GroupHasTarget(ptr.get(), e.to);
+        }
+        std::unique_lock lock(g_redirectLock);
+        for (auto& e : copy) {
+            const auto it = g_redirect.find(e.enemy.native_handle());
+            if (it != g_redirect.end() && it->second.to == e.to) {  // still the same redirect
+                it->second.inTargets = e.inTargets;
+            }
+        }
     }
+
+    bool FightsWith(RE::Actor* a_enemy, RE::ActorHandle a_who) { return GroupHasTarget(a_enemy, a_who); }
 
     void StopShader(RE::ActorHandle a_actor, RE::TESEffectShader* a_shader) { StopShaderOn(a_actor, a_shader); }
 }

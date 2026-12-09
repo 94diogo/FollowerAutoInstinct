@@ -1310,6 +1310,8 @@ namespace fai::abilities
         if (!s.player) {
             return;
         }
+        mcm::NewTick();
+        proto::RefreshRedirects();  // the target hook reads only what this checks (no engine lock off the main thread)
 
         // (1.1) down since when (for the Healer and the FAE's own lift); out of the group: forgotten
         for (auto it = g_downSince.begin(); it != g_downSince.end();) {
@@ -1351,7 +1353,7 @@ namespace fai::abilities
             // each follower's class whenever it changes, and where it came from
             static std::unordered_map<RE::FormID, int> lastClass;
             for (auto* f : s.followers) {
-                const int c = mcm::ClassOf(f);
+                const int c = mcm::ClassNow(f);
                 auto [it, added] = lastClass.try_emplace(f->GetFormID(), c);
                 if (added || it->second != c) {
                     it->second = c;
@@ -1362,7 +1364,7 @@ namespace fai::abilities
             // (1.1) the FAE's plan B for an Archer out of ammo, whenever it changes
             static std::unordered_map<RE::FormID, int> lastPlan;
             for (auto* f : s.followers) {
-                const int pl = mcm::ClassOf(f) == mcm::kArcher ? mcm::ArcherPlan(f) : mcm::kPlanBow;
+                const int pl = mcm::ClassNow(f) == mcm::kArcher ? mcm::ArcherPlan(f) : mcm::kPlanBow;
                 auto [it, added] = lastPlan.try_emplace(f->GetFormID(), pl);
                 if (!added && it->second != pl) {
                     it->second = pl;
@@ -1414,7 +1416,7 @@ namespace fai::abilities
                 auto       skip = [&](const char* why) {
                     if (logSkip) {
                         st.skipLogged = g_now;
-                        spdlog::info("skip: {} class {} {} (enemies {}, hp {:.0f}%)", NameOf(f), mcm::ClassOf(f), why, s.enemies.size(),
+                        spdlog::info("skip: {} class {} {} (enemies {}, hp {:.0f}%)", NameOf(f), mcm::ClassNow(f), why, s.enemies.size(),
                             HpPct(f) * 100.0F);
                     }
                 };
@@ -1434,7 +1436,7 @@ namespace fai::abilities
                     skip("other place");
                     continue;
                 }
-                const int c = mcm::ClassOf(f);
+                const int c = mcm::ClassNow(f);
                 if (c < 0 || c >= mcm::kClassCount || !mcm::ClassOn(c)) {
                     skip("class off");
                     continue;

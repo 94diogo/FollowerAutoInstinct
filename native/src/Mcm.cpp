@@ -277,6 +277,25 @@ namespace fai::mcm
         return DetectClass(a_actor);
     }
 
+    namespace
+    {
+        std::unordered_map<RE::FormID, int> g_classNow;  // main thread only
+    }
+
+    int ClassNow(RE::Actor* a_actor)
+    {
+        if (!a_actor) {
+            return -1;
+        }
+        const auto [it, added] = g_classNow.try_emplace(a_actor->GetFormID(), 0);
+        if (added) {
+            it->second = ClassOf(a_actor);
+        }
+        return it->second;
+    }
+
+    void NewTick() { g_classNow.clear(); }
+
     bool SayLine(RE::Actor* a_actor, int a_line)
     {
         if (!a_actor || a_line < 0 || a_line > kLineRevive || !Lines()) {

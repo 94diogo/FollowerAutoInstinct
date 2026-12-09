@@ -5,7 +5,7 @@
 // the ability lines (FAI_Say* topics, said through FAI_Native.Say) and the Papyrus natives.
 namespace fai::mcm
 {
-    inline constexpr const char* kVersion = "1.1.2";  // log and MCM
+    inline constexpr const char* kVersion = "1.1.3";  // log and MCM
 
     // class order everywhere: the FAE's
     enum Class : int
@@ -33,6 +33,8 @@ namespace fai::mcm
     int DetectClass(RE::Actor* a_actor);  // from skills, the FAE's rules
     int FaeRole(RE::Actor* a_actor);      // the role the FAE gives it (FAE_Role0..8 faction), else -1
     int ClassOf(RE::Actor* a_actor);      // the FAE's role, else picked by hand, else detected
+    int ClassNow(RE::Actor* a_actor);     // ClassOf, worked out once per tick (main thread, tick code only)
+    void NewTick();                       // forgets the ClassNow answers (start of each tick)
 
     // FAE 2.14.3+: an Archer out of ammo. The FAE sets the rank of her role faction: 0 bow, 1 the kit's sword
     // drawn (fights in melee), 2 no ammo and no sword (falls back). 0 when the FAE doesn't say (or older FAE).

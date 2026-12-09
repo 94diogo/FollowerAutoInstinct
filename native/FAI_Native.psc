@@ -16,6 +16,9 @@ String Function GetVersion() global native
 ; "" or the name of the mod that already does targets and balance (Fight With Me / Paths): FAI's stay off
 String Function GetBlocker() global native
 
+; (1.1) optional mod installed: 0 Follower Auto Equip, 1 Fuz Ro D'oh, 2 The Dragonborn's Bestiary
+Bool Function ModInstalled(Int aiMod) global native
+
 ; the DLL says an ability line through here (ObjectReference.Say has no C++ entry point)
 Function Say(Actor akActor, Topic akTopic) global
 	If akActor && akTopic && !akActor.IsDead()
