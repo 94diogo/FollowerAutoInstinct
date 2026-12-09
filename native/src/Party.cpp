@@ -2,6 +2,7 @@
 
 #include "Party.h"
 
+#include "Growth.h"
 #include "Mcm.h"
 #include "Proto.h"
 #include "Wheel.h"
@@ -991,6 +992,7 @@ namespace fai::party
             keys, g_balOn != nullptr, g_balWeight != nullptr, g_balDamage != nullptr, g_outStep != nullptr, g_inStep != nullptr,
             g_balPerk != nullptr, names, g_wheelKey != nullptr, g_wheelPad != nullptr, g_directKeys != nullptr, g_wheelSlow != nullptr,
             g_blocker);
+        growth::ResolveForms();  // after the blocker: growth gives way to Paths of the Companion
     }
 
     void InstallInput()
@@ -1025,6 +1027,7 @@ namespace fai::party
         g_lastSpellOut = -1;
         g_lastSpellIn = -1;
         g_playerHit.store(0);
+        growth::Reset();
     }
 
     void Update(double a_now, RE::PlayerCharacter* a_player, const std::vector<RE::Actor*>& a_followers, const std::vector<RE::Actor*>& a_enemies)
@@ -1069,6 +1072,7 @@ namespace fai::party
         UpdateTargets(a_player, a_followers, a_enemies);
         UpdateBalance(a_player, a_followers, a_enemies);
         UpdateStyles(a_followers);
+        growth::Update(a_followers);
     }
 
     void RestoreStyles(const char* a_why)

@@ -4,6 +4,7 @@
 
 #include <filesystem>
 
+#include "Growth.h"
 #include "Party.h"
 
 namespace fai::mcm
@@ -95,6 +96,12 @@ namespace fai::mcm
                 return false;
             }
         }
+
+        // (1.1.4) the Growth page's preview: pairs (label, value), see growth::Preview
+        std::vector<std::string> GrowPreviewNative(RE::StaticFunctionTag*, std::int32_t a_class, std::int32_t a_h, std::int32_t a_m, std::int32_t a_s)
+        {
+            return growth::Preview(a_class, a_h, a_m, a_s);
+        }
     }
 
     void ResolveForms()
@@ -143,6 +150,7 @@ namespace fai::mcm
         a_vm->RegisterFunction("GetVersion", "FAI_Native", GetVersionNative);
         a_vm->RegisterFunction("GetBlocker", "FAI_Native", GetBlockerNative);
         a_vm->RegisterFunction("ModInstalled", "FAI_Native", ModInstalledNative);
+        a_vm->RegisterFunction("GrowPreview", "FAI_Native", GrowPreviewNative);
         spdlog::info("papyrus natives registered (FAI_Native)");
         return true;
     }
