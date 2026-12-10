@@ -1,6 +1,8 @@
-# Follower Auto Instinct — SKSE plugin source
+# Follower Auto Instinct: SKSE plugin source
 
-Source code of `FollowerAutoInstinct.dll`, the SKSE plugin of **Follower Auto Instinct** (FAI), a Skyrim Special Edition mod: each follower fights by a class (tank, warrior, archer, assassin, mage, healer, summoner, paladin, spellsword) with one ability that fires on its own, plus an order wheel and a balance that scales with difficulty and party size.
+Source code of `FollowerAutoInstinct.dll`, the SKSE plugin of **Follower Auto Instinct** (FAI), a Skyrim Special Edition mod: each follower fights by a class (tank, warrior, archer, assassin, mage, healer, summoner, paladin, spellsword). The class gives them one ability that fires on its own, a target choice, a combat stance and a way to grow each level. On top of that: an order wheel, and a balance that makes followers share the difficulty you chose.
+
+With Fight With Me or Paths of the Companion installed, the target choice, stance and balance step aside (with Paths, the growth too). Orders and abilities keep working.
 
 The mod itself (installer, plugin, MCM) is on Nexus Mods. This repository holds only the DLL source, published under the GPL as its license requires.
 
@@ -10,11 +12,12 @@ The mod itself (installer, plugin, MCM) is on Nexus Mods. This repository holds 
 native/
 ├── src/                      the plugin (C++23, CommonLibSSE-NG)
 │   ├── main.cpp              SKSE entry points, messaging
-│   ├── Proto.cpp/.h          class detection, combat tick, hit events, target hook
+│   ├── Proto.cpp/.h          combat tick, hit events, the enemies' target hook
 │   ├── Abilities.cpp/.h      the class abilities
-│   ├── Party.cpp/.h          orders, wheel input, difficulty balance
+│   ├── Party.cpp/.h          orders, wheel input, target by class, stance, difficulty balance, Fight With Me / Paths detection
+│   ├── Growth.cpp/.h         grow by class (health, magicka and stamina per level)
 │   ├── Wheel.cpp/.h          the order wheel (Dear ImGui on the game's D3D11 device)
-│   └── Mcm.cpp/.h            settings read from the plugin's globals, Papyrus natives
+│   └── Mcm.cpp/.h            settings read from the plugin's globals, class detection and the FAE role, Papyrus natives
 ├── FAI_Native.psc            Papyrus side of the native functions
 ├── CMakeLists.txt, CMakePresets.json, vcpkg.json
 └── licenses (GPL-3.0, third-party notices, CommonLibSSE-NG exceptions)
