@@ -5,6 +5,7 @@
 #include "Growth.h"
 #include "Mcm.h"
 #include "Proto.h"
+#include "Sff.h"
 #include "Wheel.h"
 
 #include <Windows.h>
@@ -86,11 +87,15 @@ namespace fai::party
         void UpdateStyles(const std::vector<RE::Actor*>& a_followers)
         {
             const bool on = mcm::Enabled() && Get(g_styleOn, 1.0F) != 0.0F && !*g_blocker;
-            std::unordered_set<RE::FormID> here;
+            std::unordered_set<RE::FormID> here, sffHere;
             for (auto* f : a_followers) {
                 auto* npc = f ? f->GetActorBase() : nullptr;
                 if (!npc || !npc->IsUnique() || !mcm::IsGroupMember(f)) {
                     continue;  // a shared base would change every copy of that NPC
+                }
+                if (sff::Member(f)) {
+                    sffHere.insert(npc->GetFormID());
+                    continue;  // (1.1.5) SFF puts its own style on its followers (load, its menu): ours goes back below
                 }
                 here.insert(npc->GetFormID());
                 if (f->IsInCombat()) {
@@ -129,7 +134,7 @@ namespace fai::party
                     ++it;
                     continue;
                 }
-                PutBack(it->first, it->second, "left the group");
+                PutBack(it->first, it->second, sffHere.contains(it->first) ? "SFF follower: its style" : "left the group");
                 it = it->second.foreign ? std::next(it) : g_style.erase(it);  // keep: never fight that mod again
             }
         }
@@ -1073,6 +1078,7 @@ namespace fai::party
         UpdateBalance(a_player, a_followers, a_enemies);
         UpdateStyles(a_followers);
         growth::Update(a_followers);
+        sff::Update(a_now, a_player, a_followers);
     }
 
     void RestoreStyles(const char* a_why)

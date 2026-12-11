@@ -6,6 +6,7 @@
 
 #include "Growth.h"
 #include "Party.h"
+#include "Sff.h"
 
 namespace fai::mcm
 {
@@ -74,6 +75,7 @@ namespace fai::mcm
         RE::BSFixedString GetVersionNative(RE::StaticFunctionTag*) { return kVersion; }
 
         RE::BSFixedString GetBlockerNative(RE::StaticFunctionTag*) { return party::Blocker(); }
+        bool              SffFriendlyNative(RE::StaticFunctionTag*) { return sff::FriendlyFireBySff(); }
 
         // (1.1) optional mods for the MCM page: 0 Follower Auto Equip, 1 Fuz Ro D'oh, 2 The Dragonborn's Bestiary
         bool ModInstalledNative(RE::StaticFunctionTag*, std::int32_t a_mod)
@@ -92,6 +94,8 @@ namespace fai::mcm
                 }
             case 2:
                 return loaded("Dragonborns Bestiary.esp");
+            case 3:  // (1.1.5) SLOP Follower Framework
+                return loaded("SFF.esp");
             default:
                 return false;
             }
@@ -149,6 +153,7 @@ namespace fai::mcm
         a_vm->RegisterFunction("FaeRole", "FAI_Native", FaeRoleNative);
         a_vm->RegisterFunction("GetVersion", "FAI_Native", GetVersionNative);
         a_vm->RegisterFunction("GetBlocker", "FAI_Native", GetBlockerNative);
+        a_vm->RegisterFunction("SffFriendly", "FAI_Native", SffFriendlyNative);
         a_vm->RegisterFunction("ModInstalled", "FAI_Native", ModInstalledNative);
         a_vm->RegisterFunction("GrowPreview", "FAI_Native", GrowPreviewNative);
         spdlog::info("papyrus natives registered (FAI_Native)");

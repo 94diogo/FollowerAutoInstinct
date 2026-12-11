@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(FollowerAutoInstinct VERSION 1.1.4 LANGUAGES CXX)
+project(FollowerAutoInstinct VERSION 1.1.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,7 +33,8 @@ add_commonlibsse_plugin(FollowerAutoInstinct
         src/Abilities.cpp
         src/Party.cpp
         src/Wheel.cpp
-        src/Growth.cpp)
+        src/Growth.cpp
+        src/Sff.cpp)
 
 target_include_directories(FollowerAutoInstinct PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(FollowerAutoInstinct PRIVATE spdlog::spdlog imgui::imgui d3d11.lib)

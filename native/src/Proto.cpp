@@ -5,6 +5,7 @@
 #include "Abilities.h"
 #include "Mcm.h"
 #include "Party.h"
+#include "Sff.h"
 
 #include <Windows.h>
 
@@ -36,6 +37,10 @@ namespace fai::proto
             std::uint32_t ctrlKey = 0x3D;    // F3: the same fire hit between two NPCs outside the group (control)
             std::uint32_t diffKey = 0x3E;    // F4: difficulty Adept <-> Legendary (memory only, the INI is untouched)
             std::uint32_t weapKey = 0x3C;    // F2: the nearest follower attacks the nearest NPC; each weapon hit's damage is logged
+            std::uint32_t friendFireKey = 0xD2;   // Insert: the player's fire on the nearest follower (friendly fire)
+            std::uint32_t friendFightKey = 0xC7;  // Home: the nearest follower attacks another follower (or the player)
+            std::uint32_t friendInfoKey = 0xCF;   // End: group / SFF state in the log; the nearest follower joins SFF's faction
+            std::uint32_t friendHitKey = 0;       // (INI only) a killing hit from the player on the nearest follower
             bool          testKeys = false;  // the keys above; off: the real abilities run alone
             int           tickMs = 300;
             float         tauntRadius = 768.0F;
@@ -57,7 +62,12 @@ namespace fai::proto
             g_set.classKey = static_cast<std::uint32_t>(geti("ClassKey", 0x40));
             g_set.fireKey = static_cast<std::uint32_t>(geti("FireKey", 0x58));
             g_set.diffKey = static_cast<std::uint32_t>(geti("DiffKey", 0x3E));
+            g_set.friendFireKey = static_cast<std::uint32_t>(geti("FriendFireKey", 0xD2));
+            g_set.friendFightKey = static_cast<std::uint32_t>(geti("FriendFightKey", 0xC7));
+            g_set.friendInfoKey = static_cast<std::uint32_t>(geti("FriendInfoKey", 0xCF));
+            g_set.friendHitKey = static_cast<std::uint32_t>(geti("FriendHitKey", 0));
             g_set.testKeys = geti("TestKeys", 0) != 0;
+            sff::DevLog(g_set.testKeys);
             g_set.tickMs = std::clamp(geti("TickMs", 300), 100, 2000);
             g_tickMs.store(g_set.tickMs);
             spdlog::info("ini: TestKeys {} TauntKey {} CastKey {} TankFxKey {} MarkFxKey {} ClassKey {} TickMs {} ({})", g_set.testKeys,
@@ -1105,6 +1115,136 @@ namespace fai::proto
             Hud("FAI teste arma: comecou");
         }
 
+        // ------------------------------------------------- friendly fire / SFF (1.1.5)
+        // Insert: the player's fire (FAI_SpellFire, 30 points) on the nearest follower. With "No friendly fire" on
+        // nothing lands (the log shows the blocked spell and 0 health lost).
+        void TestFriendFire()
+        {
+            auto* pl = RE::PlayerCharacter::GetSingleton();
+            auto  fp = NearestFollower();
+            auto* f = fp.get();
+            auto* bolt = g_elemSpell[0];
+            auto* mc = pl ? pl->GetMagicCaster(RE::MagicSystem::CastingSource::kInstant) : nullptr;
+            if (!f || !bolt || !mc) {
+                Hud("FAI teste: sem seguidor ou Firebolt");
+                return;
+            }
+            const float before = AV(f, RE::ActorValue::kHealth);
+            mc->CastSpellImmediate(bolt, false, f, 1.0F, false, 0.0F, pl);
+            spdlog::info("friendly fire test: the player casts fire on {} (protection {}), hp {:.1f}", NameOf(f), sff::FriendlyOn(), before);
+            Later(1.5F, [h = f->GetHandle(), before] {
+                auto p = h.get();
+                auto* a = p.get();
+                if (!a) {
+                    return;
+                }
+                const float after = AV(a, RE::ActorValue::kHealth);
+                spdlog::info("friendly fire test: {} hp {:.1f} -> {:.1f}, lost {:.1f}", NameOf(a), before, after, before - after);
+                Hud(std::format("FAI teste fogo amigo: -{:.1f} vida", before - after));
+            });
+        }
+
+        // FriendHitKey: a hit from the player worth more than the follower's health, through the engine's damage path
+        // (the same HandleHealthDamage a weapon hit reaches): must be undone, no death, no bleedout
+        void TestFriendHit()
+        {
+            auto* pl = RE::PlayerCharacter::GetSingleton();
+            auto  fp = NearestFollower();
+            auto* f = fp.get();
+            if (!f || !pl) {
+                Hud("FAI teste: nenhum seguidor perto");
+                return;
+            }
+            const float before = AV(f, RE::ActorValue::kHealth);
+            const float dmg = before + 30.0F;
+            const bool  r = f->DoDamage(dmg, pl, true);
+            spdlog::info("friendly fire test: killing hit {:.0f} from the player on {} (protection {}), hp {:.1f} -> {:.1f} right after, "
+                         "dead {} bleeding {} (DoDamage {})",
+                dmg, NameOf(f), sff::FriendlyOn(), before, AV(f, RE::ActorValue::kHealth), f->IsDead(), f->AsActorState()->IsBleedingOut(), r);
+            for (float t : { 0.5F, 3.0F }) {
+                Later(t, [h = f->GetHandle(), before, t] {
+                    auto p = h.get();
+                    auto* a = p.get();
+                    if (!a) {
+                        return;
+                    }
+                    spdlog::info("friendly fire test: {} s after the killing hit {} hp {:.1f} (was {:.1f}), dead {} bleeding {}", t, NameOf(a),
+                        AV(a, RE::ActorValue::kHealth), before, a->IsDead(), a->AsActorState()->IsBleedingOut());
+                    if (t > 1.0F) {
+                        Hud(std::format("FAI teste golpe letal: vida {:.0f}, morto {}, caido {}", AV(a, RE::ActorValue::kHealth), a->IsDead(),
+                            a->AsActorState()->IsBleedingOut()));
+                    }
+                });
+            }
+        }
+
+        // Home: the nearest follower attacks the next follower (the player when alone). The stop is held 6 s so hits
+        // land (each one undone shows in the log); then the tick must end the fight.
+        void TestFriendFight()
+        {
+            auto* pl = RE::PlayerCharacter::GetSingleton();
+            auto  fp = NearestFollower();
+            auto* f = fp.get();
+            if (!f || !pl) {
+                Hud("FAI teste: nenhum seguidor perto");
+                return;
+            }
+            RE::NiPointer<RE::Actor> op;
+            float bd = 3000.0F;
+            ForEachHighActor([&](RE::Actor* a) {
+                if (a == f || a->IsPlayerRef() || a->IsDead() || !mcm::IsGroupMember(a)) {
+                    return;
+                }
+                const float d = Dist(a, f);
+                if (d < bd) {
+                    bd = d;
+                    op.reset(a);
+                }
+            });
+            RE::Actor* t = op ? op.get() : pl;
+            const float hpF = AV(f, RE::ActorValue::kHealth);
+            const float hpT = AV(t, RE::ActorValue::kHealth);
+            sff::HoldStops(6.0);
+            const bool ok = f->StartCombat(t);
+            spdlog::info("friendly fire test: {} attacks {} (StartCombat {}), hp {:.1f} / {:.1f}, stop held 6 s", NameOf(f), NameOf(t), ok, hpF, hpT);
+            Hud("FAI teste: briga no grupo (6 s)");
+            Later(10.0F, [fh = f->GetHandle(), th = t->GetHandle(), hpF, hpT] {
+                auto fp2 = fh.get();
+                auto tp2 = th.get();
+                auto* a = fp2.get();
+                auto* b = tp2.get();
+                if (!a || !b) {
+                    return;
+                }
+                spdlog::info("friendly fire test: after 10 s {} combat {} hp {:.1f} -> {:.1f} | {} combat {} hp {:.1f} -> {:.1f}", NameOf(a), a->IsInCombat(), hpF,
+                    AV(a, RE::ActorValue::kHealth), NameOf(b), b->IsInCombat(), hpT, AV(b, RE::ActorValue::kHealth));
+                Hud(a->IsInCombat() ? "FAI teste: a briga continua" : "FAI teste: a briga parou");
+            });
+        }
+
+        // End: the group and SFF as FAI sees them; the nearest follower is put in SFF's faction (what SFF's recruit
+        // does for membership), so its stance is left to SFF on the next tick.
+        void TestFriendInfo()
+        {
+            auto fp = NearestFollower();
+            if (auto* f = fp.get(); f && sff::Faction() && !sff::Member(f)) {
+                f->AddToFaction(sff::Faction(), 0);
+                spdlog::info("sff test: {} put in SFF's faction", NameOf(f));
+            }
+            spdlog::info("sff test: plugin {} | FAI protection {} | SFF's own friendly fire {} | essential mode {}", sff::Loaded(), sff::FriendlyOn(),
+                sff::FriendlyFireBySff(), sff::EssentialMode());
+            int n = 0;
+            ForEachHighActor([&](RE::Actor* a) {
+                if (!a->IsPlayerTeammate() || a->IsDead()) {
+                    return;
+                }
+                ++n;
+                spdlog::info("sff test: {} group {} sff {} hp {:.0f} combat {}", NameOf(a), mcm::IsGroupMember(a), sff::Member(a), AV(a, RE::ActorValue::kHealth),
+                    a->IsInCombat());
+            });
+            Hud(std::format("FAI teste: {} seguidores no log", n));
+        }
+
         class HitSink final : public RE::BSTEventSink<RE::TESHitEvent>
         {
         public:
@@ -1446,7 +1586,9 @@ namespace fai::proto
                     const auto key = b->GetIDCode();
                     if (!g_set.testKeys || (key != g_set.tauntKey && key != g_set.castKey && key != g_set.tankFxKey &&
                                                key != g_set.markFxKey && key != g_set.classKey && key != g_set.fireKey &&
-                                               key != g_set.diffKey && key != g_set.ctrlKey && key != g_set.weapKey)) {
+                                               key != g_set.diffKey && key != g_set.ctrlKey && key != g_set.weapKey &&
+                                               key != g_set.friendFireKey && key != g_set.friendFightKey && key != g_set.friendInfoKey &&
+                                               (g_set.friendHitKey == 0 || key != g_set.friendHitKey))) {
                         continue;
                     }
                     auto* ui = RE::UI::GetSingleton();
@@ -1475,6 +1617,14 @@ namespace fai::proto
                             TestFireHit(true);
                         } else if (key == g_set.weapKey) {
                             TestWeaponStart();
+                        } else if (key == g_set.friendFireKey) {
+                            TestFriendFire();
+                        } else if (key == g_set.friendFightKey) {
+                            TestFriendFight();
+                        } else if (key == g_set.friendInfoKey) {
+                            TestFriendInfo();
+                        } else if (g_set.friendHitKey != 0 && key == g_set.friendHitKey) {
+                            TestFriendHit();
                         } else if (key == g_set.diffKey) {
                             auto& d = RE::PlayerCharacter::GetSingleton()->GetGameStatsData().difficulty;
                             d = d == 5 ? 2 : 5;
@@ -1504,6 +1654,8 @@ namespace fai::proto
         mcm::ResolveForms();
         abilities::ResolveForms();
         party::ResolveForms();
+        sff::ResolveForms();
+        sff::Install();
         InstallHook();
         party::InstallInput();
         if (auto* input = g_set.testKeys ? RE::BSInputDeviceManager::GetSingleton() : nullptr) {  // test keys only
@@ -1530,6 +1682,7 @@ namespace fai::proto
             return;
         }
         ReadSettings();
+        sff::ReadIni();
         // Main thread: no tick task is running here. State is memory only.
         ClearRedirects();
         g_taunt = {};

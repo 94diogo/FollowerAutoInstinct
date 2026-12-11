@@ -16,6 +16,7 @@ native/
 │   ├── Abilities.cpp/.h      the class abilities
 │   ├── Party.cpp/.h          orders, wheel input, target by class, stance, difficulty balance, Fight With Me / Paths detection
 │   ├── Growth.cpp/.h         grow by class (health, magicka and stamina per level)
+│   ├── Sff.cpp/.h            no friendly fire inside the group (damage and spell hooks), SLOP Follower Framework support
 │   ├── Wheel.cpp/.h          the order wheel (Dear ImGui on the game's D3D11 device)
 │   └── Mcm.cpp/.h            settings read from the plugin's globals, class detection and the FAE role, Papyrus natives
 ├── FAI_Native.psc            Papyrus side of the native functions

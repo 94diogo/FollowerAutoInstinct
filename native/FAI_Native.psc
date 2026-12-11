@@ -16,8 +16,11 @@ String Function GetVersion() global native
 ; "" or the name of the mod that already does targets and balance (Fight With Me / Paths): FAI's stay off
 String Function GetBlocker() global native
 
-; (1.1) optional mod installed: 0 Follower Auto Equip, 1 Fuz Ro D'oh, 2 The Dragonborn's Bestiary
+; (1.1) optional mod installed: 0 Follower Auto Equip, 1 Fuz Ro D'oh, 2 The Dragonborn's Bestiary, 3 SLOP Follower Framework
 Bool Function ModInstalled(Int aiMod) global native
+
+; (1.1.5) SLOP Follower Framework's own friendly fire protection is on (its SFF.ini): its followers follow it
+Bool Function SffFriendly() global native
 
 ; the DLL says an ability line through here (ObjectReference.Say has no C++ entry point)
 Function Say(Actor akActor, Topic akTopic) global
@@ -25,3 +28,8 @@ Function Say(Actor akActor, Topic akTopic) global
 		akActor.Say(akTopic)
 	EndIf
 EndFunction
+
+; (1.1.4) Growth page preview for a class with these weights (health, magicka, stamina; 6 in total): pairs of
+; label and value, one per follower of that class ("Lydia (30)", "438 / 50 / 147", "-" for fixed stats);
+; with none, "$FAI_GrowGain" and the gain at the player's level ("+193 / +0 / +97")
+String[] Function GrowPreview(Int aiClass, Int aiHealth, Int aiMagicka, Int aiStamina) global native

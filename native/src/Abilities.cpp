@@ -67,6 +67,9 @@ namespace fai::abilities
         constexpr float kBurstRadius = 300.0F;
         constexpr float kHealRadius = 300.0F;
         constexpr float kHealerHp = 0.50F;
+        constexpr float kHealerOneHp = 0.30F;  // (1.1.5) one ally this low is enough (alone with the player, "2+" never came)
+        constexpr float  kLiftOnlyCostScale = 0.5F;  // (1.1.5) a lift during the circle's cooldown: half the cost
+        constexpr double kMoveCircleExtra = 3.0; // (1.1.5) a circle moved to a fallen ally lasts at least this long after
         constexpr float kRevivePct = 0.30F;
         constexpr float kAuraRadius = 500.0F;
         constexpr float kReach = 3000.0F;         // how far a follower looks for its trigger
@@ -353,20 +356,9 @@ namespace fai::abilities
         constexpr int    kMarkRetryMax = 2;
         std::unordered_map<RE::FormID, Follower> g_fol;
 
-        // (1.1) when each ally went down. With the FAE, its DLL stands a fallen follower up after its rescue
-        // heal: the Healer waits a moment before spending her ability on someone the FAE is lifting anyway.
-        std::unordered_map<RE::FormID, double> g_downSince;
-        constexpr double kFaeLiftGrace = 2.0;
-        constexpr float  kFaeHealReserve = 0.25F;  // of the magicka bar, for an FAE Healer or Paladin
-
-        bool DownLongEnough(RE::Actor* a)
-        {
-            if (!mcm::FaeInstalled() || a->IsPlayerRef()) {
-                return true;
-            }
-            auto it = g_downSince.find(a->GetFormID());
-            return it != g_downSince.end() && g_now - it->second >= kFaeLiftGrace;
-        }
+        // (1.1.5) the Healer lifts a fallen ally at once, with or without the FAE: the FAI looks every 0.3 s, the
+        // FAE's rescue every 2 s, so the FAI acts first and the FAE covers what the FAI can't (cooldown, magicka)
+        constexpr float kFaeHealReserve = 0.25F;  // of the magicka bar, for an FAE Healer or Paladin
 
         struct Applied
         {
@@ -855,23 +847,55 @@ namespace fai::abilities
             return true;
         }
 
+        // (1.1.5) a fallen ally of the group the Healer can lift now (in reach, the FAE's moment given); not the timer
+        RE::Actor* DownToLift(RE::Actor* f, const Scene& s)
+        {
+            for (auto* al : s.allies) {
+                if (IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach) {
+                    return al;
+                }
+            }
+            return nullptr;
+        }
+
+        // (1.1.5) her circle is running and an ally fell outside it: the circle goes to them (paid already)
+        void MoveCircle(Active& a, RE::Actor* f, RE::Actor* a_down, const Scene& s)
+        {
+            // someone to lift is inside already: the next pulse lifts them, the circle stays
+            for (auto* al : s.allies) {
+                if (IsDown(al) && InParty(al, s) && al->GetPosition().GetDistance(a.center) <= kHealRadius) {
+                    return;
+                }
+            }
+            if (auto ref = a.hazard.get()) {
+                ref->Disable();
+                ref->SetDelete(true);
+            }
+            a.hazard = {};
+            if (g_circle) {
+                if (auto ref = a_down->PlaceObjectAtMe(g_circle, false)) {
+                    a.hazard = ref->GetHandle();
+                }
+            }
+            a.center = a_down->GetPosition();
+            a.end = std::max(a.end, g_now + kMoveCircleExtra);
+            a.nextPulse = std::min(a.nextPulse, g_now + 1.0);
+            spdlog::info("healer: {} moves her circle to {} (fallen outside it), ends in {:.1f} s", NameOf(f), NameOf(a_down), a.end - g_now);
+        }
+
         bool TryHealer(RE::Actor* f, Follower& st, const Scene& s, float dur)
         {
             const bool canRevive = g_now >= st.reviveReady;
-            RE::Actor* down = nullptr;
+            // (1.1.5) the circle's cooldown is running: called only because someone is down, so only to lift them
+            const bool liftOnly = g_now < st.ready;
+            RE::Actor* down = canRevive ? DownToLift(f, s) : nullptr;
             RE::Actor* worst = nullptr;
             float      worstPct = 2.0F;
             int        hurt = 0;
             for (auto* al : s.allies) {
                 // (1.1.1) only the player and the group: never a summon or a raised corpse (it looked like healing
                 // an enemy, and a raised creature "down" is not a friend to lift)
-                if (Dist(al, f) > kReach || !InParty(al, s)) {
-                    continue;
-                }
-                if (IsDown(al)) {
-                    if (canRevive && !down && DownLongEnough(al)) {
-                        down = al;
-                    }
+                if (Dist(al, f) > kReach || !InParty(al, s) || IsDown(al)) {
                     continue;
                 }
                 const float pct = HpPct(al);
@@ -883,7 +907,9 @@ namespace fai::abilities
                     }
                 }
             }
-            RE::Actor* at = down ? down : (hurt >= 2 ? worst : nullptr);
+            // 2+ allies under half, or (1.1.5) one ally under 30%
+            const bool heal = !liftOnly && worst && (hurt >= 2 || worstPct < kHealerOneHp);
+            RE::Actor* at = down ? down : (heal ? worst : nullptr);
             if (!at) {
                 return false;
             }
@@ -898,8 +924,8 @@ namespace fai::abilities
                     a.hazard = ref->GetHandle();
                 }
             }
-            spdlog::info("healer: {} circle on {} ({} hurt, down {}), {:.1f}/s for {:.0f} s", NameOf(f), NameOf(at), hurt,
-                down != nullptr, a.healPerSecond, dur);
+            spdlog::info("healer: {} circle on {} ({} hurt, lowest {:.0f}%, down {}{}), {:.1f}/s for {:.0f} s", NameOf(f), NameOf(at), hurt,
+                worst ? worstPct * 100.0F : 100.0F, down != nullptr, liftOnly ? ", lift only: circle cooldown running" : "", a.healPerSecond, dur);
             g_active.push_back(std::move(a));
             return true;
         }
@@ -1076,7 +1102,7 @@ namespace fai::abilities
                 const float mx = al->GetActorValueMax(RE::ActorValue::kHealth);
                 const float hp = AV(al, RE::ActorValue::kHealth);
                 if (IsDown(al)) {
-                    if (g_now < st.reviveReady || !DownLongEnough(al) || !InParty(al, s)) {
+                    if (g_now < st.reviveReady || !InParty(al, s)) {
                         continue;
                     }
                     st.reviveReady = g_now + mcm::ReviveCooldown();
@@ -1287,7 +1313,6 @@ namespace fai::abilities
         // main thread, no tick running: the redirect table is cleared by the prototype's load handler
         g_fol.clear();
         g_active.clear();
-        g_downSince.clear();
         g_lastAbility = -100.0;
         g_lastAbilityOwner = 0;
         g_lastReal = {};
@@ -1312,19 +1337,6 @@ namespace fai::abilities
         }
         mcm::NewTick();
         proto::RefreshRedirects();  // the target hook reads only what this checks (no engine lock off the main thread)
-
-        // (1.1) down since when (for the Healer and the FAE's own lift); out of the group: forgotten
-        for (auto it = g_downSince.begin(); it != g_downSince.end();) {
-            const bool here = std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) { return al->GetFormID() == it->first; });
-            it = here ? std::next(it) : g_downSince.erase(it);
-        }
-        for (auto* al : s.allies) {
-            if (IsDown(al)) {
-                g_downSince.try_emplace(al->GetFormID(), g_now);
-            } else {
-                g_downSince.erase(al->GetFormID());
-            }
-        }
 
         // running abilities first: they end even with the mod turned off
         for (auto it = g_active.begin(); it != g_active.end();) {
@@ -1424,12 +1436,21 @@ namespace fai::abilities
                     skip("down");
                     continue;
                 }
-                if (g_now < st.ready) {
+                // (1.1.5) lifting a fallen ally has its own cooldown: it goes ahead of the circle's
+                RE::Actor* liftNow = nullptr;
+                if (mcm::ClassNow(f) == mcm::kHealer && mcm::ClassOn(mcm::kHealer) && g_now >= st.reviveReady) {
+                    liftNow = DownToLift(f, s);
+                }
+                if (g_now < st.ready && !liftNow) {
                     skip("cooldown");
                     continue;
                 }
-                if (ActiveOf(f->GetFormID())) {
-                    skip("ability running");
+                if (auto* run = ActiveOf(f->GetFormID())) {
+                    if (liftNow && run->cls == mcm::kHealer && !party::HoldAbilities() && SamePlace(f, s.player)) {
+                        MoveCircle(*run, f, liftNow, s);
+                    } else {
+                        skip("ability running");
+                    }
                     continue;
                 }
                 if (!SamePlace(f, s.player)) {
@@ -1448,8 +1469,10 @@ namespace fai::abilities
                     skip("hold order");
                     continue;  // order "hold"
                 }
-                // the cost is checked before the trigger work, paid only when it fires
-                const float cost = mcm::Cost(c);
+                // the cost is checked before the trigger work, paid only when it fires. (1.1.5, the author 11/12:
+                // "Sim, 30 de magia") a circle cast only to lift someone during the circle's cooldown costs half
+                const bool  liftOnlyCast = liftNow && g_now < st.ready && c == mcm::kHealer;
+                const float cost = liftOnlyCast ? mcm::Cost(c) * kLiftOnlyCostScale : mcm::Cost(c);
                 const auto  pool = UsesStamina(c) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka;
                 const float have = AV(f, pool);
                 // (1.1) a Healer or Paladin of the FAE also heals through the FAE (packages and scripts, all on
@@ -1460,7 +1483,7 @@ namespace fai::abilities
                     if (role == mcm::kHealer || role == mcm::kPaladin) {
                         const bool someoneDown = c == mcm::kHealer &&
                                                  std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) {
-                                                     return IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach && DownLongEnough(al);
+                                                     return IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach;
                                                  });
                         if (!someoneDown) {
                             // never more than the bar can hold beside the cost (a low-level follower still gets to use it)
@@ -1493,7 +1516,10 @@ namespace fai::abilities
                 if (cost > 0.0F) {
                     f->AsActorValueOwner()->DamageActorValue(pool, cost);
                 }
-                st.ready = g_now + mcm::Cooldown(c);
+                // a lift during the circle's cooldown leaves that cooldown as it was (its own runs from the lift)
+                if (g_now >= st.ready) {
+                    st.ready = g_now + mcm::Cooldown(c);
+                }
                 st.usedThisCombat = true;
                 g_lastAbility = g_now;
                 g_lastAbilityOwner = f->GetFormID();
