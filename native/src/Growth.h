@@ -12,6 +12,9 @@ namespace fai::growth
     // main thread, from party::Update: puts each follower's difference on, out of combat
     void Update(const std::vector<RE::Actor*>& a_followers);
 
+    // (1.1.6) kSaveGame: the abilities off for the write, back on by the next tick (kept by the few down, away or badly hurt)
+    void BeforeSave();
+
     // MCM preview for a class with the given weights: pairs of strings (label, value), one pair per
     // follower of that class ("Lydia (30)", "438 / 50 / 147"); with none, the gain at the player's level.
     std::vector<std::string> Preview(int a_class, int a_health, int a_magicka, int a_stamina);

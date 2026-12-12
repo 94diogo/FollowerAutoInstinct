@@ -6,6 +6,7 @@
 #include "Party.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,6 +40,8 @@ namespace fai::growth
         std::unordered_map<RE::FormID, Triple> g_applied;  // follower ref -> what its abilities add now (main thread)
         std::unordered_set<RE::FormID>         g_warned;   // fixed-stat followers already logged
         std::unordered_set<RE::FormID>         g_checked;  // loaded non-members already checked for our abilities
+        std::unordered_set<RE::FormID>         g_back;     // (1.1.6) abilities taken off for a save: back on even mid-fight
+        std::chrono::steady_clock::time_point  g_lentAt{};  // when they came off: never back in the same frame
 
         int PointsPerLevel()
         {
@@ -180,7 +183,7 @@ namespace fai::growth
             }
         }
 
-        void Apply(RE::Actor* a, Triple& a_have, const Triple& a_want, const char* a_why)
+        void Apply(RE::Actor* a, Triple& a_have, const Triple& a_want, const char* a_why, bool a_log = true)
         {
             if (a_have == a_want) {
                 return;
@@ -201,8 +204,10 @@ namespace fai::growth
                     SetValue(a, v, a_have[v], a_want[v]);
                 }
             }
-            spdlog::info("growth: {} ({:08X}) {:+d}/{:+d}/{:+d} -> {:+d}/{:+d}/{:+d} ({})", a->GetName(), a->GetFormID(), a_have[0], a_have[1],
-                a_have[2], a_want[0], a_want[1], a_want[2], a_why);
+            if (a_log) {
+                spdlog::info("growth: {} ({:08X}) {:+d}/{:+d}/{:+d} -> {:+d}/{:+d}/{:+d} ({})", a->GetDisplayFullName(), a->GetFormID(), a_have[0], a_have[1],
+                    a_have[2], a_want[0], a_want[1], a_want[2], a_why);
+            }
             a_have = a_want;
         }
 
@@ -238,6 +243,7 @@ namespace fai::growth
 
     void Reset()
     {
+        g_back.clear();
         g_applied.clear();
         g_warned.clear();
         g_checked.clear();
@@ -245,8 +251,8 @@ namespace fai::growth
 
     void Update(const std::vector<RE::Actor*>& a_followers)
     {
-        if (!g_ready) {
-            return;
+        if (!g_ready || std::chrono::steady_clock::now() - g_lentAt < std::chrono::milliseconds(250)) {
+            return;  // a save just took them off: not back in the same frame (they would stay with no effect)
         }
         const bool                     on = On();
         std::unordered_set<RE::FormID> here;
@@ -255,8 +261,12 @@ namespace fai::growth
                 continue;
             }
             here.insert(f->GetFormID());
-            if (f->IsInCombat() || !f->Is3DLoaded()) {
-                continue;  // between fights only: no maximum moves in the middle of one
+            const bool back = g_back.contains(f->GetFormID());
+            if (!f->Is3DLoaded() || (f->IsInCombat() && !back)) {
+                continue;  // between fights only: no maximum moves in the middle of one (but what a save took off)
+            }
+            if (back) {
+                g_back.erase(f->GetFormID());
             }
             Triple own{}, want{ 0, 0, 0 };
             int    points = 0;
@@ -265,7 +275,7 @@ namespace fai::growth
                 if (Own(f, own, points)) {
                     want = Delta(own, Weights(c), points);
                 } else if (g_warned.insert(f->GetFormID()).second) {
-                    spdlog::info("growth: {} ({:08X}) has fixed stats (no auto calc): left as is", f->GetName(), f->GetFormID());
+                    spdlog::info("growth: {} ({:08X}) has fixed stats (no auto calc): left as is", f->GetDisplayFullName(), f->GetFormID());
                 }
             }
             Apply(f, Applied(f), want, on ? "class" : "option off");
@@ -282,7 +292,7 @@ namespace fai::growth
                 }
                 if (const Triple t = ReadApplied(a); t != Triple{ 0, 0, 0 }) {
                     g_applied[a->GetFormID()] = t;
-                    spdlog::info("growth: {} ({:08X}) kept {:+d}/{:+d}/{:+d} out of the group: taking it off", a->GetName(), a->GetFormID(), t[0], t[1], t[2]);
+                    spdlog::info("growth: {} ({:08X}) kept {:+d}/{:+d}/{:+d} out of the group: taking it off", a->GetDisplayFullName(), a->GetFormID(), t[0], t[1], t[2]);
                 }
             }
         }
@@ -303,6 +313,65 @@ namespace fai::growth
             }
             Apply(a, it->second, Triple{ 0, 0, 0 }, "left the group");
             it = g_applied.erase(it);
+        }
+    }
+
+    // (1.1.6) A save keeps what an NPC's ability did to a value, even with the spell gone (Follower Tactics,
+    // measured in game): with the mod removed, the follower would keep the difference. So the abilities come off
+    // just before the game writes, and the next tick puts them back (also mid-fight, for those only). Not in a task
+    // right after the write: an ability taken off and put back in the same frame stays listed with no effect on the
+    // value (seen in game 12/12). The engine takes the value off and puts it back by itself.
+    void BeforeSave()
+    {
+        if (!g_ready) {
+            return;
+        }
+        int  members = 0, others = 0;
+        int  kept = 0;
+        auto take = [&](RE::Actor* a, Triple& t) {
+            // not bleeding out, loaded (no process: the modifier may not move) and not so hurt that taking the health
+            // off would need a heal (the save would heal her): those few keep it in this save
+            if (!a || a->IsDead() || t == Triple{ 0, 0, 0 }) {
+                return;
+            }
+            bool keep = a->IsBleedingOut() || !a->Is3DLoaded();
+            if (!keep && t[0] > 0) {
+                const float cur = a->AsActorValueOwner()->GetActorValue(RE::ActorValue::kHealth);
+                const float newMax = a->GetActorValueMax(RE::ActorValue::kHealth) - static_cast<float>(t[0]);
+                keep = cur - static_cast<float>(t[0]) < std::max(1.0F, newMax * 0.1F);
+            }
+            if (keep) {
+                ++kept;
+                return;
+            }
+            const bool member = mcm::IsGroupMember(a);
+            Apply(a, t, Triple{ 0, 0, 0 }, "save", false);  // t becomes 0: the bookkeeping says what is on
+            if (member) {
+                g_back.insert(a->GetFormID());
+                ++members;
+            } else {
+                ++others;
+            }
+        };
+        for (auto& [id, t] : g_applied) {
+            take(RE::TESForm::LookupByID<RE::Actor>(id), t);
+        }
+        // loaded actors not seen yet this session (a save from 1.1.5 or older still carries the abilities): off for
+        // good, the tick puts them back if they are in the group
+        if (auto* pl = RE::ProcessLists::GetSingleton()) {
+            for (auto& h : pl->highActorHandles) {
+                auto  p = h.get();
+                auto* a = p.get();
+                if (a && !a->IsPlayerRef() && !g_applied.contains(a->GetFormID())) {
+                    Triple t = ReadApplied(a);
+                    take(a, t);
+                }
+            }
+        }
+        g_lentAt = std::chrono::steady_clock::now();
+        if (members + others + kept > 0) {
+            spdlog::info("growth: abilities off for the save ({} in the group, {} others), back on the next tick; {} kept (down, away or badly hurt)",
+                members, others, kept);
         }
     }
 

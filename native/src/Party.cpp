@@ -68,6 +68,7 @@ namespace fai::party
             bool                foreign = false;
         };
         std::unordered_map<RE::FormID, StyleState> g_style;  // NPC base -> state
+        bool g_saveLent = false;  // (1.1.6) a save's lend is out (main thread), see BeginSave
 
         void PutBack(RE::FormID a_base, StyleState& a_st, const char* a_why)
         {
@@ -108,7 +109,7 @@ namespace fai::party
                 if (st.set && npc->combatStyle != st.set) {
                     st.foreign = true;
                     st.set = nullptr;
-                    spdlog::info("style: {} changed by another mod ({:08X}), left alone", f->GetName(),
+                    spdlog::info("style: {} changed by another mod ({:08X}), left alone", f->GetDisplayFullName(),
                         npc->combatStyle ? npc->combatStyle->GetFormID() : 0);
                     continue;
                 }
@@ -126,7 +127,7 @@ namespace fai::party
                 }
                 npc->combatStyle = want;
                 st.set = want;
-                spdlog::info("style: {} fights as class {} (style {:08X}, own {:08X})", f->GetName(), c, want->GetFormID(),
+                spdlog::info("style: {} fights as class {} (style {:08X}, own {:08X})", f->GetDisplayFullName(), c, want->GetFormID(),
                     st.orig ? st.orig->GetFormID() : 0);
             }
             for (auto it = g_style.begin(); it != g_style.end();) {
@@ -1076,8 +1077,10 @@ namespace fai::party
         }
         UpdateTargets(a_player, a_followers, a_enemies);
         UpdateBalance(a_player, a_followers, a_enemies);
-        UpdateStyles(a_followers);
-        growth::Update(a_followers);
+        if (!g_saveLent) {
+            UpdateStyles(a_followers);
+            growth::Update(a_followers);
+        }
         sff::Update(a_now, a_player, a_followers);
     }
 
@@ -1085,8 +1088,65 @@ namespace fai::party
     {
         // the entries stay (only the "another mod" ones matter after this): the next tick sees the followers again
         for (auto it = g_style.begin(); it != g_style.end();) {
+            // (1.1.6) a load before a save's task: the original is already on, not another mod's
+            if (auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(it->first);
+                g_saveLent && npc && it->second.set && !it->second.foreign && npc->combatStyle == it->second.orig) {
+                it = g_style.erase(it);
+                continue;
+            }
             PutBack(it->first, it->second, a_why);
             it = it->second.foreign ? std::next(it) : g_style.erase(it);
+        }
+    }
+
+    // (1.1.6) on save: the original style for the write and ours back by a task right after. Before, the entries
+    // were dropped and the tick skips anyone fighting, so a save mid-fight (autosave too) cost the class style
+    // until the fight ended.
+    void SaveStyles()
+    {
+        std::vector<std::pair<RE::FormID, RE::TESCombatStyle*>> lent;
+        for (auto& [id, st] : g_style) {
+            auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(id);
+            if (npc && st.set && !st.foreign && npc->combatStyle == st.set) {
+                npc->combatStyle = st.orig;
+                lent.emplace_back(id, st.orig);
+            }
+        }
+        auto*      tasks = SKSE::GetTaskInterface();
+        const auto n = lent.size();
+        if (lent.empty() || !tasks) {
+            return;
+        }
+        tasks->AddTask([lent = std::move(lent)] {
+            for (const auto& [id, orig] : lent) {
+                auto  it = g_style.find(id);
+                auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(id);
+                // still ours to put back: not dropped by a load meanwhile, and nobody else changed it
+                if (it != g_style.end() && npc && it->second.set && !it->second.foreign && npc->combatStyle == orig) {
+                    npc->combatStyle = it->second.set;
+                }
+            }
+        });
+        spdlog::info("style: {} original style(s) for the save, ours back after", n);
+    }
+
+    // (1.1.6) between the save's lend and its tasks: no style or growth change (a tick queued before the save would
+    // read the lent state), and a second save in that time lends nothing
+    bool BeginSave()
+    {
+        if (g_saveLent || !SKSE::GetTaskInterface()) {
+            return false;
+        }
+        g_saveLent = true;
+        return true;
+    }
+
+    void EndSave()
+    {
+        if (auto* tasks = SKSE::GetTaskInterface()) {
+            tasks->AddTask([] { g_saveLent = false; });  // after the lend tasks (FIFO)
+        } else {
+            g_saveLent = false;
         }
     }
 

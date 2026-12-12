@@ -14,8 +14,11 @@ namespace fai::party
         const std::vector<RE::Actor*>& a_enemies);
     bool HoldAbilities();  // order "hold": no class abilities until the fight is over
 
-    // main thread: every follower's own combat style back (before a save, on load)
+    // main thread: every follower's own combat style back (on load)
     void RestoreStyles(const char* a_why);
+    bool BeginSave();   // (1.1.6) kSaveGame: false while a lend from another save is still out
+    void EndSave();     // queues the end after the lend tasks
+    void SaveStyles();  // (1.1.6) kSaveGame: the original for the write, ours back right after
 
     // any thread
     void OnPlayerHit(RE::ActorHandle a_target);

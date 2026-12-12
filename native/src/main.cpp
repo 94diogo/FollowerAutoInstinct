@@ -2,6 +2,7 @@
 
 #include "Mcm.h"
 #include "Party.h"
+#include "Growth.h"
 #include "Proto.h"
 #include "Wheel.h"
 
@@ -36,7 +37,11 @@ namespace
             fai::proto::OnPreLoad();
             break;
         case SKSE::MessagingInterface::kSaveGame:
-            fai::party::RestoreStyles("save");  // the next tick puts the class style back
+            if (fai::party::BeginSave()) {
+                fai::party::SaveStyles();  // the original for the write, the class style back right after
+                fai::growth::BeforeSave();  // no growth ability in the save
+                fai::party::EndSave();
+            }
             break;
         case SKSE::MessagingInterface::kPostLoadGame:
         case SKSE::MessagingInterface::kNewGame:

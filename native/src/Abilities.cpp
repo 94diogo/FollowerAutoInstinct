@@ -52,6 +52,10 @@ namespace fai::abilities
         RE::TESRace*          g_raceAtroFrost = nullptr; // Skyrim 0131F6
         RE::BGSKeyword*       g_kwBoss[3] = {};          // ActorTypeDragon, ActorTypeGiant, ActorTypeDLC1Boss
         RE::BGSLocationRefType* g_lrBoss[3] = {};        // Boss, DLC2Miniboss1, DLC2Miniboss2
+        // (1.1.6) dragon priests by race, and named bosses by their base: a spawned copy has no Boss marker of its
+        // own (the list and the cases from Follower Tactics, GPL-3, Whocares66-Dev, dev/CONDITIONS.md "Rank: Boss")
+        RE::TESRace*          g_raceBoss[2] = {};          // DragonPriestRace, DLC2AcolyteDragonPriestRace
+        std::vector<RE::TESNPC*> g_npcBoss;
 
         const char* kElemName[3] = { "fire", "frost", "shock" };
         constexpr RE::ActorValue kResistAV[3] = { RE::ActorValue::kResistFire, RE::ActorValue::kResistFrost,
@@ -130,6 +134,22 @@ namespace fai::abilities
 
         bool IsBoss(RE::Actor* a)
         {
+            if (auto* race = a->GetRace()) {
+                for (auto* r : g_raceBoss) {
+                    if (r && race == r) {
+                        return true;
+                    }
+                }
+            }
+            const auto named = [](const RE::TESActorBase* b) {
+                return b && std::ranges::find(g_npcBoss, b) != g_npcBoss.end();
+            };
+            if (named(a->GetActorBase())) {
+                return true;
+            }
+            if (auto* lc = a->extraList.GetByType<RE::ExtraLeveledCreature>(); lc && named(lc->originalBase)) {
+                return true;
+            }
             for (auto* kw : g_kwBoss) {
                 if (kw && a->HasKeyword(kw)) {
                     return true;
@@ -178,11 +198,34 @@ namespace fai::abilities
             return static_cast<int>(rng() % 3);
         }
 
-        // the weakness with the Bestiary, else any element
+        // (1.1.6) an element the target is immune to (100% or more, as a flame atronach to fire) is plain to see and
+        // never chosen: a_elem if the target takes it, else another one it takes. No weakness is read here (that stays
+        // the Bestiary's); immune to all three, a_elem stays
+        constexpr float kImmune = 100.0F;
+        int NotImmune(RE::Actor* a_target, int a_elem)
+        {
+            if (!a_target || AV(a_target, kResistAV[a_elem]) < kImmune) {
+                return a_elem;
+            }
+            int ok[3];
+            int n = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (AV(a_target, kResistAV[i]) < kImmune) {
+                    ok[n++] = i;
+                }
+            }
+            if (n == 0) {
+                return a_elem;
+            }
+            static std::mt19937 rng{ std::random_device{}() };
+            return ok[rng() % n];
+        }
+
+        // the weakness with the Bestiary, else any element the target is not immune to
         int PickElement(RE::Actor* a_target)
         {
             const int w = WeaknessElem(a_target);
-            return w >= 0 ? w : AnyElement();
+            return w >= 0 ? w : NotImmune(a_target, AnyElement());
         }
 
         // Damage straight on the target, the amount sent as the magnitude (Round 4: the clean way).
@@ -1298,6 +1341,43 @@ namespace fai::abilities
         g_lrBoss[0] = dh->LookupForm<RE::BGSLocationRefType>(0x0130F7, "Skyrim.esm");
         g_lrBoss[1] = dh->LookupForm<RE::BGSLocationRefType>(0x0206B4, "Dragonborn.esm");
         g_lrBoss[2] = dh->LookupForm<RE::BGSLocationRefType>(0x01D4CC, "Dragonborn.esm");
+        g_raceBoss[0] = dh->LookupForm<RE::TESRace>(0x0131EF, "Skyrim.esm");
+        g_raceBoss[1] = dh->LookupForm<RE::TESRace>(0x03911A, "Dragonborn.esm");
+        g_npcBoss.clear();
+        static constexpr std::pair<RE::FormID, std::string_view> kNamedBoss[] = {
+            { 0x01E7D7, "Skyrim.esm" },      // Ancano
+            { 0x01B07C, "Skyrim.esm" },      // Mercer Frey
+            { 0x01BB28, "Skyrim.esm" },      // Jyrik Gauldurson
+            { 0x0AB6FF, "Skyrim.esm" },      // Mikrul Gauldurson
+            { 0x0A6842, "Skyrim.esm" },      // Sigdis Gauldurson (not his doubles)
+            { 0x0C1908, "Skyrim.esm" },      // Red Eagle
+            { 0x09CB66, "Skyrim.esm" },      // Malkoran
+            { 0x0EBE2E, "Skyrim.esm" },      // Malkoran's shade
+            { 0x045F78, "Skyrim.esm" },      // Orchendor
+            { 0x028AD3, "Skyrim.esm" },      // Malyn Varen
+            { 0x04D246, "Skyrim.esm" },      // the Caller
+            { 0x003788, "Dawnguard.esm" },   // Vyrthur
+            { 0x01A73E, "Dawnguard.esm" },   // the Soul Cairn Reaper
+            { 0x015401, "Dawnguard.esm" },   // the Forgemaster and its tiers
+            { 0x015C45, "Dawnguard.esm" },
+            { 0x015C47, "Dawnguard.esm" },
+            { 0x015C48, "Dawnguard.esm" },
+            { 0x003BA7, "Dawnguard.esm" },   // Harkon and his combat forms
+            { 0x00EC1C, "Dawnguard.esm" },
+            { 0x00EC8A, "Dawnguard.esm" },
+            { 0x01A93D, "Dawnguard.esm" },
+            { 0x01FB98, "Dragonborn.esm" },  // Miraak, the last fight
+            { 0x01A373, "Dragonborn.esm" },  // Haknir Death-Brand, spawned copies too
+            { 0x0285C3, "Dragonborn.esm" },  // the Ebony Warrior
+            { 0x019665, "Dragonborn.esm" },  // Karstaag (not the summon)
+        };
+        for (const auto& [id, plugin] : kNamedBoss) {
+            if (auto* npc = dh->LookupForm<RE::TESNPC>(id, plugin)) {
+                g_npcBoss.push_back(npc);
+            }
+        }
+        spdlog::info("bosses: priests {}/{}, named {}/{}", g_raceBoss[0] != nullptr, g_raceBoss[1] != nullptr, g_npcBoss.size(),
+            std::size(kNamedBoss));
         spdlog::info("abilities forms: tank {} warrior {} archer {} assassin {} paladin {} mark {} perk {} blade {} elems {}{}{} "
                      "names {}/10 | invis {} stendarr {} summons {}/4 mark2 {} marked perk {} fury fx {}{} circle {} aspect {} burst {} taunt mark {} undead {} boss kw {}{}{} loc {}{}{}",
             g_tankSpell != nullptr, g_warriorSpell != nullptr, g_archerSpell != nullptr, g_assassinSpell != nullptr,
@@ -1358,7 +1438,7 @@ namespace fai::abilities
                 lastGroup = group;
                 std::string list;
                 for (auto* f : s.followers) {
-                    list += fmt::format("{}{} ({:08X})", list.empty() ? "" : ", ", f->GetName(), f->GetFormID());
+                    list += fmt::format("{}{} ({:08X})", list.empty() ? "" : ", ", f->GetDisplayFullName(), f->GetFormID());
                 }
                 spdlog::info("group: {}", list.empty() ? "none" : list);
             }
@@ -1370,7 +1450,7 @@ namespace fai::abilities
                 if (added || it->second != c) {
                     it->second = c;
                     const char* from = mcm::FaeRole(f) >= 0 ? "FAE" : (c == mcm::DetectClass(f) ? "auto or MCM" : "MCM");
-                    spdlog::info("class: {} ({:08X}) -> {} ({})", f->GetName(), f->GetFormID(), c, from);
+                    spdlog::info("class: {} ({:08X}) -> {} ({})", f->GetDisplayFullName(), f->GetFormID(), c, from);
                 }
             }
             // (1.1) the FAE's plan B for an Archer out of ammo, whenever it changes
@@ -1573,6 +1653,9 @@ namespace fai::abilities
         a->lastHitTarget = a_target;
         a->lastHit = real;
         const int w = WeaknessElem(t);
+        if (w < 0) {
+            a->bladeElem = NotImmune(t, a->bladeElem);  // immune to it: one other element for the rest of the blade
+        }
         DealElement(f, t, w >= 0 ? w : a->bladeElem, 10.0F + AV(f, RE::ActorValue::kDestruction) / 5.0F, "blade");
     }
 }
