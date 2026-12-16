@@ -33,3 +33,10 @@ EndFunction
 ; label and value, one per follower of that class ("Lydia (30)", "438 / 50 / 147", "-" for fixed stats);
 ; with none, "$FAI_GrowGain" and the gain at the player's level ("+193 / +0 / +97")
 String[] Function GrowPreview(Int aiClass, Int aiHealth, Int aiMagicka, Int aiStamina) global native
+
+; (1.2) skills by use. The names of the 18 skills in the game's order, in the game's language; per skill of an
+; actor two values (the level: base + practice; the value now, with spells and gear); and whether the FAE is
+; installed (then it raises the skills and the FAI's option is off)
+String[] Function SkillNames() global native
+Int[] Function SkillSheet(Actor akActor) global native
+Bool Function SkillsByFae() global native

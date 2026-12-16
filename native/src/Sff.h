@@ -21,6 +21,9 @@ namespace fai::sff
     // main thread, every tick: who is in the group, the option, fights inside the group
     void Update(double a_now, RE::PlayerCharacter* a_player, const std::vector<RE::Actor*>& a_followers);
     bool FriendlyOn();  // FAI's protection is active now
+    bool Covers(RE::FormID a_id);
+    // (1.2) this follower's hostile effects do not reach the player for a while (its area spell around itself)
+    void ShieldPlayer(RE::FormID a_caster, double a_seconds);  // (1.2) FAI's protection is on and covers this member (not left to SFF's own)
 
     // test keys only (FollowerAutoInstinct.ini [Proto] TestKeys=1)
     void            DevLog(bool a_on);           // log every hit and spell the protection undoes

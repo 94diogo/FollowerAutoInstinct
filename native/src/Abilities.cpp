@@ -5,6 +5,9 @@
 #include "Mcm.h"
 #include "Party.h"
 #include "Proto.h"
+#include "Skills.h"
+#include "RealCast.h"
+#include "Spells.h"
 
 #include <mutex>
 #include <random>
@@ -31,6 +34,7 @@ namespace fai::abilities
         RE::SpellItem*    g_bladeSpell = nullptr;     // 80C weapon glow
         RE::SpellItem*    g_elemSpell[3] = {};        // 803-805 fire, frost, shock damage
         RE::BGSExplosion* g_elemExp[3] = {};          // 806-808 visual + sound only
+        RE::SpellItem*    g_carrier[5] = {};          // 92E-936 (1.2) real-cast carriers: destruction, restoration, conjuration, alteration, illusion
         RE::BGSMessage*   g_names[mcm::kLineRevive + 1] = {};  // 871-87A ability names (notices)
 
         // game forms
@@ -394,14 +398,17 @@ namespace fai::abilities
             RE::ActorHandle bladeTarget;        // Spellsword: target when the blade was lit
             int             markRetries = 0;    // Archer: marks that did not take this combat
             RE::ActorHandle markFailed;         // Archer: the enemy the last mark did not take on (skipped on the retry)
+            double          castRetry = 0.0;    // (1.2) a cast that ended without the ability: no new cast before this
         };
+        constexpr double kCastRetrySeconds = 3.0;
         constexpr double kMarkRetrySeconds = 5.0;
         constexpr int    kMarkRetryMax = 2;
         std::unordered_map<RE::FormID, Follower> g_fol;
 
         // (1.1.5) the Healer lifts a fallen ally at once, with or without the FAE: the FAI looks every 0.3 s, the
         // FAE's rescue every 2 s, so the FAI acts first and the FAE covers what the FAI can't (cooldown, magicka)
-        constexpr float kFaeHealReserve = 0.25F;  // of the magicka bar, for an FAE Healer or Paladin
+        constexpr float kFaeHealReserve = 0.25F;     // of the magicka bar, for an FAE Healer
+        constexpr float kFaePaladinReserve = 0.5F;   // (1.2) the FAE keeps the Paladin's lower half for heals
 
         struct Applied
         {
@@ -606,6 +613,16 @@ namespace fai::abilities
             spdlog::info("archer: marked-shot perk on {} -> has {}", NameOf(a), a->HasPerk(g_markedPerk));
         }
 
+        // (1.2) a dry run: the trigger is checked and nothing applied (the cast animation plays first); the ability
+        // the trigger would face goes in g_dryFace
+        bool       g_dry = false;
+        RE::Actor* g_dryFace = nullptr;
+        bool Dry(RE::Actor* a_face)
+        {
+            g_dryFace = a_face;
+            return g_dry;
+        }
+
         bool TryTank(RE::Actor* f, Follower&, const Scene& s, float dur)
         {
             if (!proto::HookReady()) {
@@ -631,6 +648,9 @@ namespace fai::abilities
             // worth it only if it pulls someone who is not on the Tank already
             if (std::none_of(hit.begin(), hit.end(), [f](RE::Actor* e) { return TargetOf(e) != f; })) {
                 return false;
+            }
+            if (Dry(nullptr)) {
+                return true;
             }
             Active a;
             a.cls = mcm::kTank;
@@ -667,6 +687,9 @@ namespace fai::abilities
         {
             if (HpPct(f) >= kWarriorHp || !g_warriorSpell) {
                 return false;
+            }
+            if (Dry(nullptr)) {
+                return true;
             }
             Active a;
             a.cls = mcm::kWarrior;
@@ -727,6 +750,9 @@ namespace fai::abilities
             if (!trigger) {
                 return false;
             }
+            if (Dry(best)) {
+                return true;
+            }
             Active a;
             a.cls = mcm::kArcher;
             a.owner = f->GetHandle();
@@ -769,6 +795,9 @@ namespace fai::abilities
             }
             if (onMe < 2 && HpPct(f) >= kAssassinHp) {
                 return false;
+            }
+            if (Dry(nullptr)) {
+                return true;
             }
             Active a;
             a.cls = mcm::kAssassin;
@@ -834,6 +863,9 @@ namespace fai::abilities
             if (dmg <= 0.0F || !g_elemSpell[elem]) {
                 return false;
             }
+            if (Dry(center)) {
+                return true;
+            }
             if (g_elemExp[elem] && !mcm::LowFlash()) {
                 center->PlaceObjectAtMe(g_elemExp[elem], false);
             }
@@ -878,6 +910,9 @@ namespace fai::abilities
             const bool trigger = !st.usedThisCombat || (t->GetHandle() != st.bladeTarget && WeaknessElem(t) >= 0);
             if (!trigger) {
                 return false;
+            }
+            if (Dry(t)) {
+                return true;
             }
             Active a;
             a.cls = mcm::kSpellsword;
@@ -956,6 +991,9 @@ namespace fai::abilities
             if (!at) {
                 return false;
             }
+            if (Dry(at != f ? at : nullptr)) {
+                return true;
+            }
             Active a;
             a.cls = mcm::kHealer;
             a.owner = f->GetHandle();
@@ -1008,6 +1046,9 @@ namespace fai::abilities
             auto*       spell = g_summons[tier];
             if (!spell) {
                 return false;
+            }
+            if (Dry(nullptr)) {
+                return true;
             }
             Active a;
             a.cls = mcm::kSummoner;
@@ -1106,6 +1147,9 @@ namespace fai::abilities
             if (!anyNear || (st.usedThisCombat && !undead)) {
                 return false;
             }
+            if (Dry(nullptr)) {
+                return true;
+            }
             Active a;
             a.cls = mcm::kPaladin;
             a.owner = f->GetHandle();
@@ -1125,6 +1169,10 @@ namespace fai::abilities
             TryPaladin, TrySpellsword };
 
         bool UsesStamina(int c) { return c <= mcm::kAssassin; }
+
+        // (1.2) the school of each class's cast (carrier): Tank, Warrior, Archer, Assassin, Mage, Healer, Summoner, Paladin,
+        // Spellsword -> 0 destruction, 1 restoration, 2 conjuration, 3 alteration, 4 illusion
+        constexpr int kSchool[mcm::kClassCount] = { 4, 0, 4, 4, 0, 1, 2, 1, 3 };
 
         // ---------------------------------------------------------- running ones
         void HealPulse(Active& a, RE::Actor* f, const Scene& s)
@@ -1294,6 +1342,11 @@ namespace fai::abilities
         g_summonPerk = dh->LookupForm<RE::BGSPerk>(0x870, kPlugin);
         g_markedPerk = dh->LookupForm<RE::BGSPerk>(0x8A7, kPlugin);
         g_bladeSpell = spell(0x80C, kPlugin);
+        for (int i = 0; i < 5; ++i) {
+            g_carrier[i] = spell(0x92E + 2 * i, kPlugin);
+        }
+        spdlog::info("realcast: carriers {} {} {} {} {}", g_carrier[0] != nullptr, g_carrier[1] != nullptr, g_carrier[2] != nullptr,
+            g_carrier[3] != nullptr, g_carrier[4] != nullptr);
         for (int i = 0; i < 3; ++i) {
             g_elemSpell[i] = spell(0x803 + i, kPlugin);
             g_elemExp[i] = dh->LookupForm<RE::BGSExplosion>(0x806 + i, kPlugin);
@@ -1399,6 +1452,106 @@ namespace fai::abilities
         {
             std::lock_guard lock(g_hitLock);
             g_hitOwners.clear();
+        }
+    }
+
+    namespace
+    {
+        // the ability's price and, unless a_priceOnly, the ability itself: trigger, effects, cost, cooldown, notice
+        bool Commit(RE::Actor* f, Follower& st, const Scene& s, int c, bool liftNow, bool a_priceOnly, bool a_log)
+        {
+            // the cost is checked before the trigger work, paid only when it fires. (1.1.5, the author 11/12:
+            // "Sim, 30 de magia") a circle cast only to lift someone during the circle's cooldown costs half
+            const bool  liftOnlyCast = liftNow && g_now < st.ready && c == mcm::kHealer;
+            const float cost = liftOnlyCast ? mcm::Cost(c) * kLiftOnlyCostScale : mcm::Cost(c);
+            const auto  pool = UsesStamina(c) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka;
+            const float have = AV(f, pool);
+            // (1.1) a Healer or Paladin of the FAE also heals through the FAE (packages and scripts, all on
+            // magicka): the ability leaves a quarter of the bar for that (half for a Paladin), except to lift a fallen ally
+            float reserve = 0.0F;
+            if (!UsesStamina(c) && mcm::FaeInstalled()) {
+                const int role = mcm::FaeRole(f);
+                if (role == mcm::kHealer || role == mcm::kPaladin) {
+                    const bool someoneDown = c == mcm::kHealer &&
+                                             std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) {
+                                                 return IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach;
+                                             });
+                    if (!someoneDown) {
+                        // never more than the bar can hold beside the cost (a low-level follower still gets to use it)
+                        const float mx = f->GetActorValueMax(RE::ActorValue::kMagicka);
+                        reserve = std::clamp((role == mcm::kPaladin ? kFaePaladinReserve : kFaeHealReserve) * mx, 0.0F, std::max(0.0F, mx - cost));
+                    }
+                }
+            }
+            if (have < cost + reserve) {
+                if (a_log && g_now - st.waitLogged >= 10.0) {
+                    st.waitLogged = g_now;
+                    spdlog::info("wait: {} class {} has {:.0f} {} of {:.0f} (+{:.0f} kept for the FAE's heals)", NameOf(f), c, have,
+                        UsesStamina(c) ? "stamina" : "magicka", cost, reserve);
+                }
+                return false;
+            }
+            if (a_priceOnly) {
+                return true;
+            }
+            const float dur = mcm::Duration(c);
+            const auto  before = g_active.size();
+            if (!kTry[c](f, st, s, dur)) {
+                if (a_log) {
+                    spdlog::info("skip: {} class {} no trigger at the cast's end (the fight changed)", NameOf(f), c);
+                }
+                return false;
+            }
+            if (g_active.size() > before) {
+                auto& a = g_active.back();
+                a.ownerId = f->GetFormID();
+                a.start = g_now;
+                // Assassin: the strike outlasts the invisibility
+                a.end = g_now + (c == mcm::kAssassin ? std::max(dur, kStrikeSeconds) : dur);
+            }
+            if (cost > 0.0F) {
+                f->AsActorValueOwner()->DamageActorValue(pool, cost);
+            }
+            // a lift during the circle's cooldown leaves that cooldown as it was (its own runs from the lift)
+            if (g_now >= st.ready) {
+                st.ready = g_now + mcm::Cooldown(c);
+            }
+            st.usedThisCombat = true;
+            g_lastAbility = g_now;
+            g_lastAbilityOwner = f->GetFormID();
+            spdlog::info("ability: {} class {} (cost {:.0f} {}: {:.0f} -> {:.0f}, cooldown {:.0f} s, duration {:.0f} s)", NameOf(f), c,
+                cost, UsesStamina(c) ? "stamina" : "magicka", have, AV(f, pool), mcm::Cooldown(c), dur);
+            if (c == mcm::kWarrior) {
+                Notice(kTxFury, ActorName(f));
+            }
+            mcm::SayLine(f, c);
+            return true;
+        }
+
+        // (1.2) the cast is over: the fight is looked at again and the ability applied if it still holds
+        void OnCastEnd(RE::FormID a_id, int a_class, bool a_liftOnly, bool a_fired)
+        {
+            const Scene s = Look();
+            RE::Actor*  f = nullptr;
+            for (auto* m : s.followers) {
+                if (m->GetFormID() == a_id) {
+                    f = m;
+                }
+            }
+            if (auto it = g_fol.find(a_id); it != g_fol.end()) {
+                it->second.castRetry = g_now + kCastRetrySeconds;  // cleared below once the ability is applied
+            }
+            if (!f || !s.player || !mcm::Enabled() || party::HoldAbilities() || IsDown(f) || !f->IsInCombat() || ActiveOf(a_id) ||
+                mcm::ClassNow(f) != a_class || !mcm::ClassOn(a_class) || !SamePlace(f, s.player)) {
+                spdlog::info("ability: class {} cast by {:08X} ended ({}), not applied: gone, down, out of the fight or switched", a_class,
+                    a_id, a_fired ? "fired" : "timed out");
+                return;
+            }
+            auto& st = g_fol[a_id];
+            spdlog::info("ability: {} class {} cast {}", NameOf(f), a_class, a_fired ? "fired" : "timed out: applied without it");
+            if (Commit(f, st, s, a_class, a_liftOnly, false, true)) {
+                st.castRetry = 0.0;
+            }
         }
     }
 
@@ -1549,70 +1702,72 @@ namespace fai::abilities
                     skip("hold order");
                     continue;  // order "hold"
                 }
-                // the cost is checked before the trigger work, paid only when it fires. (1.1.5, the author 11/12:
-                // "Sim, 30 de magia") a circle cast only to lift someone during the circle's cooldown costs half
-                const bool  liftOnlyCast = liftNow && g_now < st.ready && c == mcm::kHealer;
-                const float cost = liftOnlyCast ? mcm::Cost(c) * kLiftOnlyCostScale : mcm::Cost(c);
-                const auto  pool = UsesStamina(c) ? RE::ActorValue::kStamina : RE::ActorValue::kMagicka;
-                const float have = AV(f, pool);
-                // (1.1) a Healer or Paladin of the FAE also heals through the FAE (packages and scripts, all on
-                // magicka): the ability leaves a quarter of the bar for that, except to lift a fallen ally
-                float reserve = 0.0F;
-                if (!UsesStamina(c) && mcm::FaeInstalled()) {
-                    const int role = mcm::FaeRole(f);
-                    if (role == mcm::kHealer || role == mcm::kPaladin) {
-                        const bool someoneDown = c == mcm::kHealer &&
-                                                 std::any_of(s.allies.begin(), s.allies.end(), [&](RE::Actor* al) {
-                                                     return IsDown(al) && InParty(al, s) && Dist(al, f) <= kReach;
-                                                 });
-                        if (!someoneDown) {
-                            // never more than the bar can hold beside the cost (a low-level follower still gets to use it)
-                            const float mx = f->GetActorValueMax(RE::ActorValue::kMagicka);
-                            reserve = std::clamp(kFaeHealReserve * mx, 0.0F, std::max(0.0F, mx - cost));
-                        }
-                    }
-                }
-                if (have < cost + reserve) {
-                    if (g_now - st.waitLogged >= 10.0) {
-                        st.waitLogged = g_now;
-                        spdlog::info("wait: {} class {} has {:.0f} {} of {:.0f} (+{:.0f} kept for the FAE's heals)", NameOf(f), c, have,
-                            UsesStamina(c) ? "stamina" : "magicka", cost, reserve);
-                    }
+                // the price first (paid only when the ability fires)
+                if (!Commit(f, st, s, c, liftNow != nullptr, true, true)) {
                     continue;
                 }
-                const float dur = mcm::Duration(c);
-                const auto  before = g_active.size();
-                if (!kTry[c](f, st, s, dur)) {
-                    skip("no trigger");
+                if (realcast::Busy(f)) {
+                    skip("casting");
                     continue;
                 }
-                if (g_active.size() > before) {
-                    auto& a = g_active.back();
-                    a.ownerId = f->GetFormID();
-                    a.start = g_now;
-                    // Assassin: the strike outlasts the invisibility
-                    a.end = g_now + (c == mcm::kAssassin ? std::max(dur, kStrikeSeconds) : dur);
+                if (g_now < st.castRetry) {
+                    skip("last cast found nothing");
+                    continue;
                 }
-                if (cost > 0.0F) {
-                    f->AsActorValueOwner()->DamageActorValue(pool, cost);
+                // (1.2) the real cast: the trigger checked dry, the carrier lent to the left hand; the ability is applied
+                // when the spell leaves it (OnCastEnd), the fight looked at again then
+                if (auto* carrier = g_carrier[kSchool[c]]; carrier) {
+                    g_dry = true;
+                    g_dryFace = nullptr;
+                    const bool trig = kTry[c](f, st, s, mcm::Duration(c));
+                    g_dry = false;
+                    if (!trig) {
+                        skip("no trigger");
+                        continue;
+                    }
+                    const auto fid = f->GetFormID();
+                    const bool liftOnly = liftNow != nullptr && g_now < st.ready && c == mcm::kHealer;
+                    if (realcast::Start(f, carrier, g_dryFace, [fid, c, liftOnly](bool fired) { OnCastEnd(fid, c, liftOnly, fired); })) {
+                        g_lastAbility = g_now;
+                        g_lastAbilityOwner = fid;
+                        spdlog::info("ability: {} class {} begins its cast ({}{}{})", NameOf(f), c, carrier->GetName(),
+                            g_dryFace ? " at " : "", g_dryFace ? NameOf(g_dryFace) : "");
+                        continue;
+                    }
                 }
-                // a lift during the circle's cooldown leaves that cooldown as it was (its own runs from the lift)
-                if (g_now >= st.ready) {
-                    st.ready = g_now + mcm::Cooldown(c);
-                }
-                st.usedThisCombat = true;
-                g_lastAbility = g_now;
-                g_lastAbilityOwner = f->GetFormID();
-                spdlog::info("ability: {} class {} (cost {:.0f} {}: {:.0f} -> {:.0f}, cooldown {:.0f} s, duration {:.0f} s)", NameOf(f), c,
-                    cost, UsesStamina(c) ? "stamina" : "magicka", have, AV(f, pool), mcm::Cooldown(c), dur);
-                if (c == mcm::kWarrior) {
-                    Notice(kTxFury, ActorName(f));
-                }
-                mcm::SayLine(f, c);
+                Commit(f, st, s, c, liftNow != nullptr, false, true);
             }
         }
         party::Update(g_now, s.player, s.followers, s.enemies);
+        realcast::Tick(g_now);
+        // a carrier left in a hand with no run (a save made mid-cast by an older build, a crash): taken away
+        for (auto* f : s.followers) {
+            if (realcast::Busy(f)) {
+                continue;
+            }
+            for (bool left : { true, false }) {
+                auto* o = f->GetEquippedObject(left);
+                if (auto* sp = o ? o->As<RE::SpellItem>() : nullptr; sp && IsCarrier(sp->GetFormID())) {
+                    f->DeselectSpell(sp);
+                    static std::unordered_map<RE::FormID, double> said;
+                    if (auto& t = said.try_emplace(f->GetFormID(), -1e9).first->second; g_now - t >= 10.0 || g_now < t) {
+                        t = g_now;
+                        spdlog::info("realcast: {} had a carrier in hand with no cast, taken away", NameOf(f));
+                    }
+                }
+            }
+        }
+        spells::Update(s.followers);
+        if (!party::HoldAbilities()) {
+            spells::Area(g_now, s.followers, s.allies, s.enemies);  // (1.2) area spells around oneself
+        }
+        skills::Update(g_now, s.followers);
         RebuildHitOwners();
+    }
+
+    bool IsCarrier(RE::FormID a_spell)
+    {
+        return a_spell && std::any_of(std::begin(g_carrier), std::end(g_carrier), [a_spell](RE::SpellItem* c) { return c && c->GetFormID() == a_spell; });
     }
 
     bool WantsHit(RE::FormID a_attacker)

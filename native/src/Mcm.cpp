@@ -7,6 +7,7 @@
 #include "Growth.h"
 #include "Party.h"
 #include "Sff.h"
+#include "Skills.h"
 
 namespace fai::mcm
 {
@@ -25,7 +26,7 @@ namespace fai::mcm
 
         constexpr float kDefCd[kClassCount] = { 20, 45, 60, 40, 25, 40, 60, 45, 30 };
         constexpr float kDefDur[kClassCount] = { 8, 10, 10, 3, 0, 6, 30, 15, 15 };
-        constexpr float kDefCost[kClassCount] = { 30, 25, 50, 30, 40, 60, 80, 50, 40 };
+        constexpr float kDefCost[kClassCount] = { 30, 25, 50, 30, 40, 60, 80, 30, 40 };  // (1.2) Paladin 50 -> 30
 
         RE::TESGlobal*  g_enabled = nullptr;
         RE::TESGlobal*  g_notices = nullptr;
@@ -106,6 +107,11 @@ namespace fai::mcm
         {
             return growth::Preview(a_class, a_h, a_m, a_s);
         }
+
+        // (1.2) skills by use: the sheet (names; level and value now per skill) and whether the FAE does it instead
+        std::vector<std::string>  SkillNamesNative(RE::StaticFunctionTag*) { return skills::Names(); }
+        std::vector<std::int32_t> SkillSheetNative(RE::StaticFunctionTag*, RE::Actor* a_actor) { return skills::Sheet(a_actor); }
+        bool                      SkillsByFaeNative(RE::StaticFunctionTag*) { return skills::FaeHasIt(); }
     }
 
     void ResolveForms()
@@ -156,6 +162,9 @@ namespace fai::mcm
         a_vm->RegisterFunction("SffFriendly", "FAI_Native", SffFriendlyNative);
         a_vm->RegisterFunction("ModInstalled", "FAI_Native", ModInstalledNative);
         a_vm->RegisterFunction("GrowPreview", "FAI_Native", GrowPreviewNative);
+        a_vm->RegisterFunction("SkillNames", "FAI_Native", SkillNamesNative);
+        a_vm->RegisterFunction("SkillSheet", "FAI_Native", SkillSheetNative);
+        a_vm->RegisterFunction("SkillsByFae", "FAI_Native", SkillsByFaeNative);
         spdlog::info("papyrus natives registered (FAI_Native)");
         return true;
     }

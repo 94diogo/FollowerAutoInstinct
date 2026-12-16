@@ -7,6 +7,7 @@ namespace fai::abilities
 {
     void ResolveForms();  // kDataLoaded
     void Update();        // main thread, from the tick, only while the game is not paused
+    bool IsCarrier(RE::FormID a_spell);  // (1.2) one of the real-cast carriers (no school training)
     void Reset();         // on load: forget every cooldown and running ability (nothing is dispelled)
 
     // hit sink side: any thread

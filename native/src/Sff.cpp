@@ -42,6 +42,11 @@ namespace fai::sff
         std::atomic<bool>                     g_devLog{ false };
         std::chrono::steady_clock::time_point g_holdUntil{};
 
+        // (1.2) followers casting an area spell around themselves: their hostile effects never reach the player until then
+        // deadlines in the tick's game seconds (frozen in menus and pauses, like the cast and the burn)
+        std::unordered_map<RE::FormID, double> g_playerShield;  // under g_lock
+        std::atomic<double>                    g_clock{ 0.0 };   // the tick's time, for the hooks off the main thread
+
         bool InGroup(RE::FormID a_id)
         {
             std::shared_lock l(g_lock);
@@ -56,11 +61,16 @@ namespace fai::sff
             }
             const auto      target = a_target->GetFormID();
             std::shared_lock l(g_lock);
+            if (a_target->IsPlayerRef()) {
+                auto it = g_playerShield.find(a_source->GetFormID());
+                return it != g_playerShield.end() && g_clock.load(std::memory_order_relaxed) < it->second;
+            }
             return g_group.contains(target) && !g_sffSkip.contains(target) && (a_source->IsPlayerRef() || g_group.contains(a_source->GetFormID()));
         }
 
         // Actor::HandleHealthDamage (vfunc 0x104): the damage has landed; a friendly hit is given back at once and
         // the original is skipped (no grudge against the one who hit; the stagger of the swing may still play)
+        template <int I>
         struct HealthDamage
         {
             static void thunk(RE::Actor* a_this, RE::Actor* a_attacker, float a_damage)
@@ -83,6 +93,7 @@ namespace fai::sff
         // MagicTarget::AddTarget (vfunc 0x01 of the actor's MagicTarget part): a hostile effect from the player or a
         // follower never lands on a follower (fire, frost, paralysis, a stray Fury...). Heals and buffs pass. A mod that
         // puts a hostile effect on a follower on purpose with the player as caster is blocked too while the option is on.
+        template <int I>
         struct AddTarget
         {
             static bool thunk(RE::MagicTarget* a_this, RE::MagicTarget::AddTargetData& a_data)
@@ -159,9 +170,14 @@ namespace fai::sff
     void Install()
     {
         REL::Relocation<std::uintptr_t> character{ RE::VTABLE_Character[0] };
-        HealthDamage::func = character.write_vfunc(0x104, HealthDamage::thunk);
+        HealthDamage<0>::func = character.write_vfunc(0x104, HealthDamage<0>::thunk);
         REL::Relocation<std::uintptr_t> magicTarget{ RE::VTABLE_Character[4] };  // Character's MagicTarget part
-        AddTarget::func = magicTarget.write_vfunc(0x01, AddTarget::thunk);
+        AddTarget<0>::func = magicTarget.write_vfunc(0x01, AddTarget<0>::thunk);
+        // (1.2) the player has its own tables: a follower's area spell must not burn the player (ShieldPlayer)
+        REL::Relocation<std::uintptr_t> player{ RE::VTABLE_PlayerCharacter[0] };
+        HealthDamage<1>::func = player.write_vfunc(0x104, HealthDamage<1>::thunk);
+        REL::Relocation<std::uintptr_t> playerTarget{ RE::VTABLE_PlayerCharacter[4] };  // same base order as Character
+        AddTarget<1>::func = playerTarget.write_vfunc(0x01, AddTarget<1>::thunk);
         spdlog::info("friendly fire hooks installed");
     }
 
@@ -171,6 +187,7 @@ namespace fai::sff
             std::unique_lock l(g_lock);  // a new save: last session's group is gone until the next tick
             g_group.clear();
             g_sffSkip.clear();
+            g_playerShield.clear();
         }
         g_on = false;
         g_stoppedAt.clear();
@@ -194,6 +211,25 @@ namespace fai::sff
     int  EssentialMode() { return g_sffEssential.load(); }
     bool FriendlyOn() { return g_on.load(); }
 
+    void ShieldPlayer(RE::FormID a_caster, double a_seconds)
+    {
+        const double now = g_clock.load();
+        const double until = now + a_seconds;
+        std::unique_lock l(g_lock);
+        std::erase_if(g_playerShield, [now](const auto& kv) { return now >= kv.second; });
+        auto& u = g_playerShield[a_caster];
+        u = (std::max)(u, until);
+    }
+
+    bool Covers(RE::FormID a_id)
+    {
+        if (!g_on.load()) {
+            return false;
+        }
+        std::shared_lock l(g_lock);
+        return g_group.contains(a_id) && !g_sffSkip.contains(a_id);
+    }
+
     void DevLog(bool a_on) { g_devLog = a_on; }
     void HoldStops(double a_seconds)
     {
@@ -203,6 +239,7 @@ namespace fai::sff
 
     void Update(double a_now, RE::PlayerCharacter* a_player, const std::vector<RE::Actor*>& a_followers)
     {
+        g_clock = a_now;
         // SFF's menu writes its INI during the game: look at the file's time every few seconds
         if (g_loaded && a_now >= g_iniCheckAt) {
             g_iniCheckAt = a_now + 5.0;

@@ -6,6 +6,9 @@
 #include "Mcm.h"
 #include "Party.h"
 #include "Sff.h"
+#include "Skills.h"
+#include "RealCast.h"
+#include "Spells.h"
 
 #include <Windows.h>
 
@@ -40,6 +43,9 @@ namespace fai::proto
             std::uint32_t friendFireKey = 0xD2;   // Insert: the player's fire on the nearest follower (friendly fire)
             std::uint32_t friendFightKey = 0xC7;  // Home: the nearest follower attacks another follower (or the player)
             std::uint32_t friendInfoKey = 0xCF;   // End: group / SFF state in the log; the nearest follower joins SFF's faction
+            std::uint32_t realCastKey = 0x0D;     // "=": (1.2) a real cast test on the nearest follower
+            std::uint32_t realSelf = 0x0005AD5C;  // Oakflesh
+            std::uint32_t realAimed = 0x0001C789; // Firebolt
             std::uint32_t friendHitKey = 0;       // (INI only) a killing hit from the player on the nearest follower
             bool          testKeys = false;  // the keys above; off: the real abilities run alone
             int           tickMs = 300;
@@ -66,6 +72,9 @@ namespace fai::proto
             g_set.friendFightKey = static_cast<std::uint32_t>(geti("FriendFightKey", 0xC7));
             g_set.friendInfoKey = static_cast<std::uint32_t>(geti("FriendInfoKey", 0xCF));
             g_set.friendHitKey = static_cast<std::uint32_t>(geti("FriendHitKey", 0));
+            g_set.realCastKey = static_cast<std::uint32_t>(geti("RealCastKey", 0x0D));
+            g_set.realSelf = static_cast<std::uint32_t>(geti("RealCastSelf", 0x0005AD5C));
+            g_set.realAimed = static_cast<std::uint32_t>(geti("RealCastAimed", 0x0001C789));
             g_set.testKeys = geti("TestKeys", 0) != 0;
             sff::DevLog(g_set.testKeys);
             g_set.tickMs = std::clamp(geti("TickMs", 300), 100, 2000);
@@ -640,6 +649,66 @@ namespace fai::proto
             int             ticksLeft = 0;
         };
         CastCheck g_castCheck;
+
+        // (1.2) real cast test: Oakflesh on oneself, then Firebolt at the nearest enemy, from the left hand
+        int g_realNext = 0;
+        void TestRealCast()
+        {
+            // the follower with the most magicka (the test spells cost it)
+            RE::NiPointer<RE::Actor> casterPtr;
+            float most = -1.0F;
+            ForEachHighActor([&](RE::Actor* a) {
+                if (!mcm::IsGroupMember(a)) {
+                    return;
+                }
+                if (const float m = a->AsActorValueOwner()->GetActorValue(RE::ActorValue::kMagicka); m > most) {
+                    most = m;
+                    casterPtr.reset(a);
+                }
+            });
+            auto* caster = casterPtr.get();
+            if (!caster) {
+                Hud("FAI teste: nenhum seguidor perto");
+                return;
+            }
+            const bool aimed = (g_realNext++ % 2) == 1;
+            auto* spell = RE::TESForm::LookupByID<RE::SpellItem>(aimed ? g_set.realAimed : g_set.realSelf);
+            RE::Actor* target = caster;
+            if (aimed) {
+                target = nullptr;
+                float best = 1e30F;
+                ForEachHighActor([&](RE::Actor* a) {
+                    if (a->IsDead() || IsOurSide(a) || !a->IsHostileToActor(RE::PlayerCharacter::GetSingleton())) {
+                        return;
+                    }
+                    if (const float d = Dist(a, caster); d < best) {
+                        best = d;
+                        target = a;
+                    }
+                });
+                if (!target) {
+                    Hud("FAI teste: sem inimigo perto");
+                    return;
+                }
+            }
+            const auto  th = target->GetHandle();
+            const float hp0 = target->AsActorValueOwner()->GetActorValue(RE::ActorValue::kHealth);
+            const bool ok = spell && realcast::Start(caster, spell, target, [th, hp0](bool fired) {
+                Hud(fired ? "FAI teste: lancou" : "FAI teste: nao lancou");
+                std::thread([th, hp0] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                    SKSE::GetTaskInterface()->AddTask([th, hp0] {
+                        if (auto p = th.get()) {
+                            spdlog::info("test: real cast target {} health {:.0f} -> {:.0f} (1.5 s after)", NameOf(p.get()), hp0,
+                                p->AsActorValueOwner()->GetActorValue(RE::ActorValue::kHealth));
+                        }
+                    });
+                }).detach();
+            });
+            spdlog::info("test: real cast {} by {} at {} ({})", spell ? spell->GetName() : "missing", NameOf(caster),
+                target ? NameOf(target) : "-", ok ? "started" : "not started");
+            Hud(ok ? fmt::format("FAI teste: {}", spell->GetName()) : std::string("FAI teste: ocupado"));
+        }
 
         void TestCast()
         {
@@ -1588,6 +1657,7 @@ namespace fai::proto
                                                key != g_set.markFxKey && key != g_set.classKey && key != g_set.fireKey &&
                                                key != g_set.diffKey && key != g_set.ctrlKey && key != g_set.weapKey &&
                                                key != g_set.friendFireKey && key != g_set.friendFightKey && key != g_set.friendInfoKey &&
+                                               key != g_set.realCastKey &&
                                                (g_set.friendHitKey == 0 || key != g_set.friendHitKey))) {
                         continue;
                     }
@@ -1625,6 +1695,8 @@ namespace fai::proto
                             TestFriendInfo();
                         } else if (g_set.friendHitKey != 0 && key == g_set.friendHitKey) {
                             TestFriendHit();
+                        } else if (key == g_set.realCastKey) {
+                            TestRealCast();
                         } else if (key == g_set.diffKey) {
                             auto& d = RE::PlayerCharacter::GetSingleton()->GetGameStatsData().difficulty;
                             d = d == 5 ? 2 : 5;
@@ -1656,6 +1728,10 @@ namespace fai::proto
         party::ResolveForms();
         sff::ResolveForms();
         sff::Install();
+        spells::ResolveForms();
+        spells::Install();
+        realcast::InstallHold();
+        skills::ResolveForms();
         InstallHook();
         party::InstallInput();
         if (auto* input = g_set.testKeys ? RE::BSInputDeviceManager::GetSingleton() : nullptr) {  // test keys only
@@ -1693,6 +1769,9 @@ namespace fai::proto
         g_later.clear();
         abilities::Reset();
         party::Reset();
+        spells::Reset();
+        skills::Reset();
+        realcast::Reset();
         g_stats = {};
         g_ready.store(true);
         spdlog::info("game loaded: ready");
