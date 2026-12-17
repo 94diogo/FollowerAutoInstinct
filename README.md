@@ -36,7 +36,7 @@ cmake --preset release
 cmake --build build/release
 ```
 
-Run it from a "x64 Native Tools" / VS developer shell. The DLL lands in `native\build\release\FollowerAutoInstinct.dll`. One build covers SE and AE (Address Library); tested on 1.6.1170.
+Run it from a "x64 Native Tools" / VS developer shell. The DLL lands in `native\build\release\FollowerAutoInstinct.dll`. Tested only on AE 1.6.1170; untested on SE 1.5.97 and other versions, so it may not work there.
 
 The DLL does nothing without `FollowerAutoInstinct.esp` from the Nexus download.
 

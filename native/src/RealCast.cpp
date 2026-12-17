@@ -7,7 +7,7 @@
 
 // The way in (the engine's own call beneath the player's press and the combat AI's casts) is
 // MagicCaster's request to cast, RelocationID 33623 (SE) / 34401 (AE): caster, item, target, a flag
-// the callers pass clear. Learned from Follower Tactics (Whocares66-Dev, GPL-3), credited in the changelog.
+// the callers pass clear. Learned from Follower Tactics (Whocares66-Dev, GPL-3).
 
 namespace fai::realcast
 {
