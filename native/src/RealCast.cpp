@@ -1,5 +1,6 @@
 #include "RealCast.h"
 
+#include <array>
 #include <cmath>
 #include <mutex>
 
@@ -121,9 +122,35 @@ namespace fai::realcast
             return c && !c->currentSpell && c->state.get() == RE::MagicCaster::State::kNone;
         }
 
+        // (1.2.1) Follower Auto Equip lends its own show spells to a hand for its heals (FAE 2.19, FAE_HealShowSelf and
+        // FAE_HealShowOther): never ours to keep. Only these two: the FAE's real heals a Healer knows stay normal spells
+        bool FaeLent(const RE::TESForm* a_form)
+        {
+            static const std::array<RE::SpellItem*, 2> shows = [] {
+                auto* dh = RE::TESDataHandler::GetSingleton();
+                return std::array<RE::SpellItem*, 2>{ dh ? dh->LookupForm<RE::SpellItem>(0xDAB, "FollowerAutoEquip.esp") : nullptr,
+                    dh ? dh->LookupForm<RE::SpellItem>(0xDAC, "FollowerAutoEquip.esp") : nullptr };
+            }();
+            return a_form && (a_form == shows[0] || a_form == shows[1]);
+        }
+
+        // (1.2.1) the FAE's own real cast running on this actor (its DLL's export, FAE 2.19 and later; none = never)
+        bool FaeBusy(RE::FormID a_id)
+        {
+            using Fn = bool (*)(std::uint32_t);
+            static const Fn fn = [] {
+                const HMODULE m = GetModuleHandleA("FollowerAutoEquip.dll");
+                return m ? reinterpret_cast<Fn>(GetProcAddress(m, "FAE_RealCastBusy")) : nullptr;
+            }();
+            return fn && fn(a_id);
+        }
+
         void Lend(RE::Actor* a, Run& r)
         {
             r.before = a->GetEquippedObject(true);
+            if (FaeLent(r.before)) {
+                r.before = nullptr;  // (1.2.1) not given back after our cast: the FAE takes its own back
+            }
             if (auto* rw = a->GetEquippedObject(false); rw) {
                 if (auto* w = rw->As<RE::TESObjectWEAP>(); w && (w->IsBow() || w->IsCrossbow() || w->IsTwoHandedSword() || w->IsTwoHandedAxe())) {
                     r.twoHanded = w;
@@ -239,6 +266,10 @@ namespace fai::realcast
             }
             switch (r.step) {
             case Step::kLend:
+                // (1.2.1) the FAE's heal took a hand since Start: leave the hand to it (ours applies without the cast)
+                if (FaeLent(a->GetEquippedObject(true)) || FaeLent(a->GetEquippedObject(false))) {
+                    return "the FAE's heal holds a hand";
+                }
                 r.magicka = a->AsActorValueOwner()->GetActorValue(RE::ActorValue::kMagicka);
                 Lend(a, r);
                 if (!a->AsActorState()->IsWeaponDrawn()) {
@@ -386,6 +417,10 @@ namespace fai::realcast
         if (!a_actor || !a_spell || !LeftCaster(a_actor)) {
             return false;
         }
+        // (1.2.1) a hand busy with the FAE's own cast (its lent heal spell): wait, so neither takes the other's hand
+        if (FaeLent(a_actor->GetEquippedObject(true)) || FaeLent(a_actor->GetEquippedObject(false)) || FaeBusy(a_actor->GetFormID())) {
+            return false;
+        }
         std::scoped_lock l(g_lock);
         for (auto& r : g_runs) {
             if (r.actorId == a_actor->GetFormID()) {
@@ -478,4 +513,11 @@ namespace fai::realcast
         std::scoped_lock b(g_busyLock);
         g_busy.clear();
     }
+}
+
+// (1.2.1) for Follower Auto Equip's DLL: our real cast is running on this actor (its own waits while ours does)
+extern "C" __declspec(dllexport) bool FAI_RealCastBusy(std::uint32_t a_formID)
+{
+    auto* a = RE::TESForm::LookupByID<RE::Actor>(a_formID);
+    return a && fai::realcast::Busy(a);
 }

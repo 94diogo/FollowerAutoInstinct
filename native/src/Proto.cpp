@@ -1330,6 +1330,10 @@ namespace fai::proto
                 if (!a_event || !g_ready.load() || !a_event->cause || !a_event->target) {
                     return RE::BSEventNotifyControl::kContinue;
                 }
+                // (1.2.1) skills grow by the blows really dealt, blocked and taken (blocked ones too, so before the filter)
+                skills::OnHit(a_event->cause.get(), a_event->target.get(), a_event->source,
+                    a_event->flags.any(RE::TESHitEvent::Flag::kHitBlocked), a_event->flags.any(RE::TESHitEvent::Flag::kBashAttack),
+                    a_event->flags.any(RE::TESHitEvent::Flag::kSneakAttack));
                 if (a_event->flags.any(RE::TESHitEvent::Flag::kHitBlocked, RE::TESHitEvent::Flag::kBashAttack)) {
                     return RE::BSEventNotifyControl::kContinue;
                 }

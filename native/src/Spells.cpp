@@ -442,14 +442,16 @@ namespace fai::spells
             };
             const std::string name = f->GetName();
             const std::string what = spell->GetName();
-            sff::ShieldPlayer(id, spell->GetChargeTime() + 12.0);  // the charge, the cast and the burn after it
             if (realcast::Start(f, spell, closest, [name, what, id](bool fired) {
                     spdlog::info("spells: {} area spell {} {}", name, what, fired ? "cast" : "not cast");
                     if (fired) {
                         sff::ShieldPlayer(id, 12.0);  // the burn lasts after the cast
                     }
                 }, check)) {
+                sff::ShieldPlayer(id, spell->GetChargeTime() + 12.0);  // the charge, the cast and the burn after it
                 spdlog::info("spells: {} begins {} around itself ({} enemies in {:.0f} u)", name, what, in, ring);
+            } else {
+                g_areaNext[id] = a_now + 3.0;  // (1.2.1) the hand was busy (another cast, the FAE's heal): try again soon
             }
         }
     }

@@ -41,11 +41,26 @@ namespace fai::skills
             double                   outSince = -1.0;
             double                   missingSince = -1.0;  // out of 3D (not in the tick's list) since
             bool                     worthy = false;
-            std::set<RE::ActorValue> schools;  // schools of magic cast in this fight
+            // (1.2.1) what the follower really did in this fight: per skill, spells cast, weapon hits landed,
+            // blows blocked and sneak attacks; and the weapon blows taken (the armor worn at the end trains)
+            std::map<RE::ActorValue, int> uses;
+            int                           taken = 0;
+        };
+        constexpr int kMaxUses = 5;  // (1.2.1) at most 5 uses of a skill a fight, so one long fight is not a jump
+        // (1.2.1, review) the opening blow (a sneak attack, a first arrow, a buff) lands before the tick sees the follower
+        // in combat: a teammate's uses with no fight yet wait this long, and join the fight when it starts
+        constexpr double kEarlyWindow = 3.0;  // tick clock seconds (it stops in menus, as the fights do)
+        struct Early
+        {
+            double at = -1000.0;  // the first use (not refreshed: the window does not slide)
+            Fight  counts;
         };
 
         std::mutex                         g_lock;  // g_fights (the cast event comes from another thread)
         std::unordered_map<RE::FormID, Fight> g_fights;
+        std::unordered_map<RE::FormID, Early> g_early;  // (1.2.1) uses of a teammate before their fight starts
+        std::atomic<bool>                     g_any{ false };  // (1.2.1) the option is on: the events look at all
+        std::atomic<double>                   g_clock{ 0.0 };  // (1.2.1) the tick clock, for the events' early counts
         // per follower and skill (co-save), under g_progLock (the MCM sheet reads it from a Papyrus thread). The gain is the FAI's own points: the level for the
         // rule and the sheet is base + gain (the permanent modifier may carry other mods' changes too)
         struct Progress
@@ -118,9 +133,13 @@ namespace fai::skills
             RE::SendHUDMessage::ShowHUDMessage(s.c_str());
         }
 
-        // one use of a skill (the FAE's rule): a point once the uses reach 1 + level^2 / 400
-        void Practice(RE::Actor* a_actor, RE::ActorValue a_av)
+        // a_uses uses of a skill (the FAE's rule): a point once the uses reach 1 + level^2 / 400; one point at most a fight
+        void Practice(RE::Actor* a_actor, RE::ActorValue a_av, int a_uses)
         {
+            if (a_uses <= 0) {
+                return;
+            }
+            a_uses = std::min(a_uses, kMaxUses);
             const auto  key = std::make_pair(a_actor->GetFormID(), static_cast<std::uint32_t>(a_av));
             std::scoped_lock l(g_progLock);
             const float lvl = Level(a_actor, a_av);
@@ -136,10 +155,10 @@ namespace fai::skills
                 return;
             }
             auto& p = g_progress[key];
-            float       total = p.uses + Speed();
+            float       total = p.uses + static_cast<float>(a_uses) * Speed();
             const float need = 1.0F + lvl * lvl / 400.0F;
             if (total >= need) {
-                total -= need;
+                total = 0.0F;  // (review) no spare uses carried: the next point needs uses of its own
                 a_actor->AsActorValueOwner()->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kPermanent, a_av, 1.0F);
                 p.gain += 1.0F;
                 const int now = static_cast<int>(lvl + 1.0F);
@@ -151,36 +170,25 @@ namespace fai::skills
             p.uses = total;
         }
 
-        // after a fight that counts: what the follower used
-        void FightPractice(RE::Actor* a_actor, const std::set<RE::ActorValue>& a_schools)
+        // (1.2.1) after a fight that counts: each skill by what the follower really did, like the player's
+        void FightPractice(RE::Actor* a_actor, Fight& a_fight)
         {
-            if (auto* w = a_actor->GetEquippedObject(false); w && w->IsWeapon()) {
-                auto* weap = w->As<RE::TESObjectWEAP>();
-                if (weap->IsBow() || weap->IsCrossbow()) {
-                    Practice(a_actor, RE::ActorValue::kArchery);
-                } else if (weap->IsOneHandedSword() || weap->IsOneHandedDagger() || weap->IsOneHandedAxe() || weap->IsOneHandedMace()) {
-                    Practice(a_actor, RE::ActorValue::kOneHanded);
-                } else if (weap->IsTwoHandedSword() || weap->IsTwoHandedAxe()) {
-                    Practice(a_actor, RE::ActorValue::kTwoHanded);
-                }
-            }
-            // a shield is worn armor, not the left hand's object
-            if (auto* sh = a_actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kShield); sh && sh->IsShield()) {
-                Practice(a_actor, RE::ActorValue::kBlock);
-            }
-            if (auto* body = a_actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody)) {
+            // blows taken train the armor worn at the end
+            if (auto* body = a_actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody); body && a_fight.taken > 0) {
                 const auto type = body->GetArmorType();
                 if (type == RE::BGSBipedObjectForm::ArmorType::kLightArmor) {
-                    Practice(a_actor, RE::ActorValue::kLightArmor);
+                    a_fight.uses[RE::ActorValue::kLightArmor] += a_fight.taken;
                 } else if (type == RE::BGSBipedObjectForm::ArmorType::kHeavyArmor) {
-                    Practice(a_actor, RE::ActorValue::kHeavyArmor);
+                    a_fight.uses[RE::ActorValue::kHeavyArmor] += a_fight.taken;
                 }
             }
-            for (auto av : a_schools) {
-                Practice(a_actor, av);
-            }
+            // the Assassin keeps to the shadows even when no blow was a sneak attack
             if (mcm::ClassOf(a_actor) == mcm::kAssassin) {
-                Practice(a_actor, RE::ActorValue::kSneak);
+                auto& s = a_fight.uses[RE::ActorValue::kSneak];
+                s = std::max(s, 1);
+            }
+            for (const auto& [av, n] : a_fight.uses) {
+                Practice(a_actor, av, n);
             }
         }
     }
@@ -213,6 +221,29 @@ namespace fai::skills
     {
         std::scoped_lock l(g_lock);
         g_fights.clear();
+        g_early.clear();
+    }
+
+    namespace
+    {
+        // g_lock held: where a use of this actor goes. The fight, if the tick already opened one; else, for a teammate,
+        // the early counts that join the fight when it starts (the opening blow)
+        Fight* Slot(RE::FormID a_id, bool a_mate)
+        {
+            if (auto it = g_fights.find(a_id); it != g_fights.end()) {
+                return &it->second;
+            }
+            if (!a_mate) {
+                return nullptr;
+            }
+            const double now = g_clock.load();
+            auto&        e = g_early[a_id];
+            if (now - e.at > kEarlyWindow) {
+                e.counts = Fight{};  // old counts from another moment
+                e.at = now;
+            }
+            return &e.counts;
+        }
     }
 
     void OnCast(RE::Actor* a_actor, RE::FormID a_spell)
@@ -226,9 +257,70 @@ namespace fai::skills
             av != RE::ActorValue::kIllusion && av != RE::ActorValue::kRestoration) {
             return;
         }
+        if (!g_any.load()) {
+            return;
+        }
+        const bool mate = a_actor->IsPlayerTeammate();
         std::scoped_lock l(g_lock);
-        if (auto it = g_fights.find(a_actor->GetFormID()); it != g_fights.end()) {
-            it->second.schools.insert(av);
+        if (auto* f = Slot(a_actor->GetFormID(), mate)) {
+            auto& n = f->uses[av];
+            n = std::min(n + 1, 1000);
+        }
+    }
+
+    void OnHit(RE::TESObjectREFR* a_cause, RE::TESObjectREFR* a_target, RE::FormID a_source, bool a_blocked, bool a_bash, bool a_sneak)
+    {
+        if (!g_any.load() || !a_cause || !a_target || a_cause == a_target) {
+            return;
+        }
+        // (review) a blow between actors in a real fight: not on a barrel, not the player and a follower hitting each other
+        auto* cause = a_cause->As<RE::Actor>();
+        auto* target = a_target->As<RE::Actor>();
+        if (!cause || !target || cause->IsPlayerRef() || target->IsPlayerRef()) {
+            return;
+        }
+        const bool causeMate = cause->IsPlayerTeammate();
+        const bool targetMate = target->IsPlayerTeammate();
+        if (causeMate && targetMate) {
+            return;  // two followers: a stray blow, not training
+        }
+        // a physical blow only: a weapon (bound ones too) or an arrow; spells, poison, traps and a staff's spell train
+        // no weapon or armor
+        auto* weap = RE::TESForm::LookupByID<RE::TESObjectWEAP>(a_source);
+        if (weap && weap->IsStaff()) {
+            weap = nullptr;
+        }
+        std::scoped_lock l(g_lock);
+        auto add = [](Fight& a_f, RE::ActorValue a_av) {
+            auto& n = a_f.uses[a_av];
+            n = std::min(n + 1, 1000);
+        };
+        if (auto* fp = Slot(cause->GetFormID(), causeMate)) {
+            auto& f = *fp;
+            if (a_bash) {
+                add(f, RE::ActorValue::kBlock);  // a bash trains Block, as the player's does
+            } else if (weap) {
+                if (weap->IsBow() || weap->IsCrossbow()) {
+                    add(f, RE::ActorValue::kArchery);
+                } else if (weap->IsOneHandedSword() || weap->IsOneHandedDagger() || weap->IsOneHandedAxe() || weap->IsOneHandedMace()) {
+                    add(f, RE::ActorValue::kOneHanded);
+                } else if (weap->IsTwoHandedSword() || weap->IsTwoHandedAxe()) {
+                    add(f, RE::ActorValue::kTwoHanded);
+                }
+                if (a_sneak) {
+                    add(f, RE::ActorValue::kSneak);
+                }
+            }
+        }
+        if (!weap) {
+            return;
+        }
+        if (auto* fp = Slot(target->GetFormID(), targetMate)) {
+            if (a_blocked) {
+                add(*fp, RE::ActorValue::kBlock);
+            } else {
+                fp->taken = std::min(fp->taken + 1, 1000);
+            }
         }
     }
 
@@ -236,7 +328,7 @@ namespace fai::skills
     {
         const bool   on = On();
         const double now = a_now;
-        std::vector<std::pair<RE::Actor*, std::set<RE::ActorValue>>> done;
+        std::vector<std::pair<RE::Actor*, Fight>> done;
         {
             std::scoped_lock l(g_lock);
             static int lastOn = -1;
@@ -244,10 +336,14 @@ namespace fai::skills
                 lastOn = on;
                 spdlog::info("skills: growth {}", on ? "on" : "off");
             }
+            g_any.store(on);
+            g_clock.store(now);
             if (!on) {
                 g_fights.clear();
+                g_early.clear();
                 return;
             }
+            std::erase_if(g_early, [&](const auto& a_e) { return now - a_e.second.at > kEarlyWindow; });
             std::unordered_set<RE::FormID> here;
             for (auto* f : a_followers) {
                 if (!f || f->IsDead()) {
@@ -258,6 +354,14 @@ namespace fai::skills
                 if (f->IsInCombat()) {
                     if (it == g_fights.end()) {
                         it = g_fights.emplace(f->GetFormID(), Fight{ now }).first;
+                        // (1.2.1) the opening blow, if it came just before
+                        if (auto e = g_early.find(f->GetFormID()); e != g_early.end()) {
+                            for (const auto& [av, n] : e->second.counts.uses) {
+                                it->second.uses[av] += n;
+                            }
+                            it->second.taken += e->second.counts.taken;
+                            g_early.erase(e);
+                        }
                     }
                     auto& fight = it->second;
                     fight.outSince = -1.0;
@@ -272,10 +376,10 @@ namespace fai::skills
                     if (fight.outSince < 0.0) {
                         fight.outSince = now;
                     } else if (now - fight.outSince >= kOutSeconds) {
-                        spdlog::info("skills: {} fight ends ({:.0f} s, worthy {}, schools {})", f->GetDisplayFullName(),
-                            fight.outSince - fight.start, fight.worthy, fight.schools.size());
+                        spdlog::info("skills: {} fight ends ({:.0f} s, worthy {}, {} skills used, {} blows taken)", f->GetDisplayFullName(),
+                            fight.outSince - fight.start, fight.worthy, fight.uses.size(), fight.taken);
                         if (fight.worthy || fight.outSince - fight.start >= kWorthySeconds) {
-                            done.emplace_back(f, std::move(fight.schools));
+                            done.emplace_back(f, std::move(fight));
                         }
                         g_fights.erase(it);
                     }
@@ -299,8 +403,8 @@ namespace fai::skills
                 }
             }
         }
-        for (auto& [f, schools] : done) {
-            FightPractice(f, schools);
+        for (auto& [f, fight] : done) {
+            FightPractice(f, fight);
         }
     }
 
@@ -384,5 +488,6 @@ namespace fai::skills
         }
         std::scoped_lock l(g_lock);
         g_fights.clear();
+        g_early.clear();
     }
 }
