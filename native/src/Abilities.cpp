@@ -1541,7 +1541,7 @@ namespace fai::abilities
             if (auto it = g_fol.find(a_id); it != g_fol.end()) {
                 it->second.castRetry = g_now + kCastRetrySeconds;  // cleared below once the ability is applied
             }
-            if (!f || !s.player || !mcm::Enabled() || party::HoldAbilities() || IsDown(f) || !f->IsInCombat() || ActiveOf(a_id) ||
+            if (!f || !s.player || !mcm::Enabled() || party::HoldAbilities() || IsDown(f) || (!a_fired && realcast::IsDown(f)) || !f->IsInCombat() || ActiveOf(a_id) ||
                 mcm::ClassNow(f) != a_class || !mcm::ClassOn(a_class) || !SamePlace(f, s.player)) {
                 spdlog::info("ability: class {} cast by {:08X} ended ({}), not applied: gone, down, out of the fight or switched", a_class,
                     a_id, a_fired ? "fired" : "timed out");
@@ -1708,6 +1708,10 @@ namespace fai::abilities
                 }
                 if (realcast::Busy(f)) {
                     skip("casting");
+                    continue;
+                }
+                if (realcast::IsDown(f)) {
+                    skip("down, waits to get up");  // (1.2.2) the cast and the ability wait, the price was not paid
                     continue;
                 }
                 if (g_now < st.castRetry) {

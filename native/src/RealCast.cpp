@@ -63,6 +63,7 @@ namespace fai::realcast
             bool                      lent = false;
             bool                      drew = false;
             bool                      fired = false;  // the cast event for our spell came
+            int                       castingTicks = 0;  // (1.2.2) ticks after our release with the left hand in kCasting on our spell
             bool                      requested = false;  // our own cast was asked (an AI cast before that is not ours)
             int                       highest = 0;    // the caster state reached (log)
             float                     magicka = 0.0F;
@@ -132,6 +133,13 @@ namespace fai::realcast
                     dh ? dh->LookupForm<RE::SpellItem>(0xDAC, "FollowerAutoEquip.esp") : nullptr };
             }();
             return a_form && (a_form == shows[0] || a_form == shows[1]);
+        }
+
+        // (1.2.2) bleeding out, knocked down or in ragdoll: the hand never gets Ready, the weapon would only be off for nothing
+        bool Down(RE::Actor* a)
+        {
+            const auto* st = a ? a->AsActorState() : nullptr;
+            return !st || st->IsBleedingOut() || st->GetKnockState() != RE::KNOCK_STATE_ENUM::kNormal || a->IsInRagdollState();
         }
 
         // (1.2.1) the FAE's own real cast running on this actor (its DLL's export, FAE 2.19 and later; none = never)
@@ -258,6 +266,9 @@ namespace fai::realcast
             if (!caster) {
                 return "no left caster";
             }
+            if (!r.fired && r.step != Step::kFire && Down(a)) {
+                return "the caster went down";  // (1.2.2) after the release, the spell may already be out: kFire decides
+            }
             const double in = g_now - r.stepAt;
             const auto   state = caster->state.get();
             r.highest = (std::max)(r.highest, static_cast<int>(state));
@@ -353,7 +364,20 @@ namespace fai::realcast
                 if (r.fired) {
                     return "fired";
                 }
-                return in > kFireSeconds ? "no cast event after the release" : nullptr;
+                if (state == RE::MagicCaster::State::kCasting && caster->currentSpell == r.spell) {
+                    ++r.castingTicks;
+                }
+                if (in > kFireSeconds) {
+                    // (1.2.2) no cast event, but the left hand held our spell in kCasting for more than one tick after the
+                    // release: it went out and the event came late or not at all. Decided only here, at the end, so the
+                    // hand is never swapped back while the spell may still be leaving it
+                    if (r.castingTicks >= 2) {
+                        r.fired = true;
+                        return "fired (seen leaving the hand)";
+                    }
+                    return "no cast event after the release";
+                }
+                return nullptr;
             }
             return "?";
         }
@@ -418,7 +442,8 @@ namespace fai::realcast
             return false;
         }
         // (1.2.1) a hand busy with the FAE's own cast (its lent heal spell): wait, so neither takes the other's hand
-        if (FaeLent(a_actor->GetEquippedObject(true)) || FaeLent(a_actor->GetEquippedObject(false)) || FaeBusy(a_actor->GetFormID())) {
+        if (Down(a_actor) || FaeLent(a_actor->GetEquippedObject(true)) || FaeLent(a_actor->GetEquippedObject(false)) ||
+            FaeBusy(a_actor->GetFormID())) {
             return false;
         }
         std::scoped_lock l(g_lock);
@@ -439,6 +464,11 @@ namespace fai::realcast
         g_runs.push_back(std::move(r));
         SetBusy(a_actor->GetFormID(), true);
         return true;
+    }
+
+    bool IsDown(RE::Actor* a_actor)
+    {
+        return Down(a_actor);
     }
 
     bool Busy(const RE::Actor* a_actor)

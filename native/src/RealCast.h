@@ -15,6 +15,9 @@ namespace fai::realcast
 
     bool Busy(const RE::Actor* a_actor);
 
+    // (1.2.2) bleeding out, knocked down or in ragdoll: no real cast starts (the caller waits instead of applying)
+    bool IsDown(RE::Actor* a_actor);
+
     // the combat AI's score of every item the attack-spell hooks do not cover, held at 0 for a follower whose
     // real cast is in flight: the AI must not take the hand back mid-cast (Spells.cpp holds the rest)
     void InstallHold();
